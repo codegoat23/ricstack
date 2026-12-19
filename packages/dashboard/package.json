@@ -21,6 +21,7 @@
     "@base-ui/react": "^1.0.0",
     "@ricstack/core": "0.1.0",
     "@ricstack/execution": "0.1.0",
+    "@ricstack/figma": "0.1.0",
     "@ricstack/notifications": "0.1.0",
     "@ricstack/orchestrator": "0.1.0",
     "@ricstack/persistence": "0.1.0",
@@ -35,7 +36,8 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "reicon-react": "^1.2.7",
-    "tailwind-merge": "^3.3.0"
+    "tailwind-merge": "^3.3.0",
+    "thinking-orbs": "^0.3.2"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.7",

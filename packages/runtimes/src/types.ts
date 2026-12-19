@@ -1,4 +1,5 @@
 import type { AgentRole, CapabilityProfile, TokenUsage } from '@ricstack/core';
+import type { ProviderImageAttachment } from '@ricstack/providers';
 
 export interface AgentRunRequest<T> {
   jobId: string;
@@ -9,6 +10,8 @@ export interface AgentRunRequest<T> {
   workspaceDir: string;
   systemPrompt: string;
   userPrompt: string;
+  /** Optional multimodal images (e.g. Figma screenshot + live Playwright app screenshots). */
+  images?: ProviderImageAttachment[];
   outputSchema: Record<string, unknown>;
   validateOutput: (raw: unknown) => T;
   maxSteps?: number;

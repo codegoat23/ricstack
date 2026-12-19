@@ -109,7 +109,16 @@
         "enabled": { "type": "boolean" },
         "transport": { "type": "string", "enum": ["http"] },
         "mcpUrl": { "type": "string", "minLength": 1 },
-        "designUrl": { "type": "string" }
+        "designUrl": { "type": "string" },
+        "watch": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "intervalMinutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+            "notifyEmail": { "type": "boolean" }
+          }
+        }
       }
     },
     "mcp": {
@@ -182,6 +191,20 @@
           "type": "array",
           "minItems": 1,
           "items": { "$ref": "#/definitions/checkCommand" }
+        },
+        "preview": {
+          "type": "object",
+          "required": ["command"],
+          "additionalProperties": false,
+          "properties": {
+            "command": { "type": "string", "minLength": 1 },
+            "readyPath": { "type": "string" },
+            "startupTimeoutSec": { "type": "integer", "minimum": 3, "maximum": 120 },
+            "routes": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
         }
       }
     },

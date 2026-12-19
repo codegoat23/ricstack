@@ -247,6 +247,22 @@ export const ARCHITECTURE_OUTPUT_SCHEMA = {
     apiEndpoints: { type: 'array', items: { type: 'string' } },
     verificationPlan: { type: 'array', items: { type: 'string' } },
     risks: { type: 'array', items: { type: 'string' } },
+    milestones: {
+      type: 'array',
+      maxItems: 8,
+      items: {
+        type: 'object',
+        required: ['id', 'title', 'goal', 'deliverables', 'verification'],
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', minLength: 1 },
+          title: { type: 'string', minLength: 1 },
+          goal: { type: 'string', minLength: 1 },
+          deliverables: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+          verification: { type: 'string', minLength: 1 },
+        },
+      },
+    },
   },
 } as const;
 

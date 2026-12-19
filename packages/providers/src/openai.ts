@@ -37,6 +37,21 @@ function toOpenAIMessages(messages: ProviderMessage[]): Array<Record<string, unk
         })),
       };
     }
+    if (msg.role === 'user' && msg.images && msg.images.length > 0) {
+      const parts: Array<Record<string, unknown>> = [{ type: 'text', text: msg.content }];
+      for (const img of msg.images) {
+        if (img.label) {
+          parts.push({ type: 'text', text: `[Image: ${img.label}]` });
+        }
+        parts.push({
+          type: 'image_url',
+          image_url: {
+            url: `data:${img.mimeType};base64,${img.base64}`,
+          },
+        });
+      }
+      return { role: 'user', content: parts };
+    }
     return {
       role: msg.role,
       content: msg.content ?? '',

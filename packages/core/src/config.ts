@@ -28,6 +28,11 @@ export const DEFAULT_PRICING_USD_PER_MILLION: RicStackConfig['pricingUsdPerMilli
   'openai:o4-mini': { input: 1.1, output: 4.4, cacheRead: 0.275 },
   'openai:gpt-4o': { input: 2.5, output: 10.0, cacheRead: 1.25 },
   'openai:gpt-4o-mini': { input: 0.15, output: 0.6, cacheRead: 0.075 },
+  'anthropic:claude-sonnet-4-5': { input: 3.0, output: 15.0, cacheRead: 0.3, cacheWrite: 3.75 },
+  'anthropic:claude-opus-4-1': { input: 15.0, output: 75.0, cacheRead: 1.5, cacheWrite: 18.75 },
+  'anthropic:claude-haiku-3-5': { input: 0.8, output: 4.0, cacheRead: 0.08, cacheWrite: 1.0 },
+  'gemini:gemini-2.5-pro': { input: 1.25, output: 10.0, cacheRead: 0.31 },
+  'gemini:gemini-2.5-flash': { input: 0.15, output: 0.6, cacheRead: 0.0375 },
   'mock:default': { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 };
 
@@ -179,6 +184,11 @@ export function parseAndValidateConfig(rawYaml: string): RicStackConfig {
       ...(typeof raw.figma?.designUrl === 'string' && raw.figma.designUrl.trim()
         ? { designUrl: raw.figma.designUrl.trim() }
         : {}),
+      watch: {
+        enabled: raw.figma?.watch?.enabled ?? false,
+        intervalMinutes: Math.max(1, Math.min(1440, Number(raw.figma?.watch?.intervalMinutes ?? 10) || 10)),
+        notifyEmail: raw.figma?.watch?.notifyEmail ?? false,
+      },
     },
     mcp: {
       servers: Array.isArray(raw.mcp?.servers)
@@ -210,6 +220,20 @@ export function parseAndValidateConfig(rawYaml: string): RicStackConfig {
     checks: {
       setup: normalizeChecks(raw.checks?.setup),
       gate: normalizeChecks(raw.checks?.gate),
+      ...(raw.checks?.preview?.command
+        ? {
+            preview: {
+              command: String(raw.checks.preview.command),
+              ...(raw.checks.preview.readyPath ? { readyPath: String(raw.checks.preview.readyPath) } : {}),
+              ...(raw.checks.preview.startupTimeoutSec
+                ? { startupTimeoutSec: Number(raw.checks.preview.startupTimeoutSec) }
+                : {}),
+              ...(Array.isArray(raw.checks.preview.routes)
+                ? { routes: raw.checks.preview.routes.map(String) }
+                : {}),
+            },
+          }
+        : {}),
     },
     protectedPaths,
     surfaces: {

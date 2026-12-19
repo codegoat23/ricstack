@@ -5,3 +5,4 @@ export * from './router.js';
 export * from './safety.js';
 export * from './schemas.js';
 export * from './artifacts.js';
+export * from './credentials.js';

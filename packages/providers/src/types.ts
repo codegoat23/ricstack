@@ -12,9 +12,15 @@ export interface ToolCall {
   arguments: Record<string, unknown>;
 }
 
+export interface ProviderImageAttachment {
+  mimeType: string;
+  base64: string;
+  label?: string;
+}
+
 export type ProviderMessage =
   | { role: 'system'; content: string }
-  | { role: 'user'; content: string }
+  | { role: 'user'; content: string; images?: ProviderImageAttachment[] }
   | { role: 'assistant'; content: string | null; toolCalls?: ToolCall[] }
   | { role: 'tool'; toolCallId: string; name: string; content: string };
 

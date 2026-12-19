@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { BotAvatar } from 'bot-avatars';
-import { GitPullRequest, Layers, Plus, Terminal, X } from '@/components/icons';
+import { Figma, GitPullRequest, Layers, Plus, Terminal, X } from '@/components/icons';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   ConfirmationAction,
@@ -25,8 +25,14 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
+  AgentOrb,
+  stageToOrbLabel,
+  stageToOrbState,
+} from '@/components/space-ui/agent-orb';
+import {
   ACTIVE_STAGES,
   WAITING_STAGES,
+  type FigmaChangeProposal,
   type JobDetailResponse,
 } from '@/lib/types';
 import { cn, formatCurrency } from '@/lib/utils';
@@ -39,6 +45,9 @@ export interface OrchestratorChatFloatProps {
   actionBusy: boolean;
   onDecision: (decision: 'approve' | 'changes' | 'reject', comment: string) => Promise<void>;
   onOpenSubmit: () => void;
+  figmaProposals?: FigmaChangeProposal[];
+  onApproveFigmaProposal?: (proposalId: string) => Promise<void>;
+  onDismissFigmaProposal?: (proposalId: string) => Promise<void>;
 }
 
 const GHOST_AVATAR_URL =
@@ -266,6 +275,9 @@ export function OrchestratorChatFloat({
   actionBusy,
   onDecision,
   onOpenSubmit,
+  figmaProposals = [],
+  onApproveFigmaProposal,
+  onDismissFigmaProposal,
 }: OrchestratorChatFloatProps) {
   const [open, setOpen] = React.useState(false);
   const reduced = useReducedMotion();
@@ -683,6 +695,18 @@ export function OrchestratorChatFloat({
                 <div className="flex min-w-0 items-center gap-2.5">
                   <BotAvatar type="ghost" size={34} state={botState} />
                   <span className="truncate text-sm font-semibold text-foreground">Ghost</span>
+                  {(ghostTyping || isRunning || isWaiting) && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background/80 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                      <AgentOrb
+                        state={ghostTyping ? 'weaving' : stageToOrbState(job?.stage)}
+                        orbSize={20}
+                        active
+                      />
+                      <span>
+                        {ghostTyping ? 'Thinking...' : stageToOrbLabel(job?.stage)}
+                      </span>
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5">
                   {!interactiveEnabled && job && (
@@ -716,6 +740,46 @@ export function OrchestratorChatFloat({
                   <Plus className="h-3.5 w-3.5" />
                   New Idea
                 </Button>
+              </div>
+            )}
+
+            {/* Pending Figma Design-Change Proposals -> shadcn Base UI Confirmation */}
+            {figmaProposals.length > 0 && (
+              <div className="shrink-0 space-y-2 border-b border-border bg-surface/50 px-3 py-2.5">
+                {figmaProposals.slice(0, 2).map((proposal) => (
+                  <ToolConfirmation
+                    key={proposal.id}
+                    approval={{ id: proposal.id, approved: undefined }}
+                    state="approval-requested"
+                    icon={<Figma className="h-4 w-4" />}
+                  >
+                    <ConfirmationTitle
+                      description={
+                        proposal.summary.join(' · ') ||
+                        'Changes detected in your watched Figma design file.'
+                      }
+                    >
+                      {proposal.title} — implement in repo?
+                    </ConfirmationTitle>
+                    <ConfirmationRequest>
+                      <ConfirmationActions>
+                        <ConfirmationAction
+                          variant="outline"
+                          disabled={actionBusy}
+                          onClick={() => void onDismissFigmaProposal?.(proposal.id)}
+                        >
+                          Dismiss
+                        </ConfirmationAction>
+                        <ConfirmationAction
+                          disabled={actionBusy}
+                          onClick={() => void onApproveFigmaProposal?.(proposal.id)}
+                        >
+                          Approve
+                        </ConfirmationAction>
+                      </ConfirmationActions>
+                    </ConfirmationRequest>
+                  </ToolConfirmation>
+                ))}
               </div>
             )}
 
@@ -780,6 +844,40 @@ export function OrchestratorChatFloat({
                 </AnimatePresence>
               </div>
             )}
+
+            {/* Live Thinking / Working Hero Orb Banner (size 64) when Ghost is actively working */}
+            <AnimatePresence initial={false}>
+              {(isRunning || ghostTyping) && (
+                <motion.div
+                  key="ghost-thinking-orb-banner"
+                  initial={reduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                  animate={reduced ? { opacity: 1 } : { opacity: 1, height: 'auto' }}
+                  exit={reduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                  transition={{ duration: 0.2 }}
+                  className="shrink-0 overflow-hidden border-b border-border bg-surface/65"
+                >
+                  <div className="flex items-center gap-4 px-4 py-3">
+                    <AgentOrb
+                      state={ghostTyping ? 'weaving' : stageToOrbState(job?.stage)}
+                      orbSize={64}
+                      active
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-foreground">
+                        {ghostTyping
+                          ? 'Ghost is thinking...'
+                          : stageToOrbLabel(job?.stage)}
+                      </div>
+                      <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                        {job
+                          ? `${job.issueTitle} · round ${job.round}/${job.roundLimit}`
+                          : 'Coordinating autonomous agents'}
+                      </p>
+                    </div>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             {/* Arc UI ChatThread */}
             <div className="min-h-0 flex-1">

@@ -325,6 +325,11 @@ export interface DashboardConfig {
     transport: 'http';
     mcpUrl: string;
     designUrl?: string;
+    watch: {
+      enabled: boolean;
+      intervalMinutes: number;
+      notifyEmail: boolean;
+    };
   };
   mcp: {
     servers: McpServerConfig[];
@@ -342,10 +347,58 @@ export interface DashboardConfig {
   };
 }
 
+export type CredentialMethod = 'oauth' | 'device_flow' | 'token';
+
+export interface ConnectionSummary {
+  id: string;
+  connected: boolean;
+  source: 'vault' | 'env' | 'none';
+  method?: CredentialMethod;
+  accountLabel?: string;
+  avatarUrl?: string;
+  scopes?: string[];
+  expiresAt?: string;
+  hasRefreshToken?: boolean;
+  resourceUrl?: string;
+  updatedAt?: string;
+  envVar?: string;
+}
+
+export interface AuthConnectionsResponse {
+  connections: Record<string, ConnectionSummary>;
+  interactiveEnabled: boolean;
+}
+
+export interface McpOAuthStartResponse {
+  authorizationUrl: string;
+  state: string;
+  resourceUrl: string;
+  scopes: string[];
+}
+
+export interface GitHubDeviceStartResponse {
+  flowId: string;
+  userCode: string;
+  verificationUri: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export type GitHubDevicePollResponse =
+  | { status: 'pending'; interval: number }
+  | {
+      status: 'connected';
+      summary: ConnectionSummary;
+      connections: Record<string, ConnectionSummary>;
+      interactiveEnabled: boolean;
+    }
+  | { status: 'expired' | 'denied'; error: string };
+
 export interface DashboardConfigResponse {
   writable: boolean;
   config: DashboardConfig;
   envStatus: Record<string, boolean>;
+  connections?: Record<string, ConnectionSummary>;
   figmaParsed: ParsedFigmaDesignUrl | null;
 }
 
@@ -356,6 +409,59 @@ export interface McpTestResponse {
   toolsCount: number;
   toolNames: string[];
   error?: string;
+  httpStatus?: number;
+  authRequired?: boolean;
+  wwwAuthenticate?: string;
+}
+
+export interface FigmaWatchState {
+  watchKey: string;
+  fileKey: string;
+  nodeId: string | null;
+  figmaUrl: string;
+  lastSource: 'rest_versions' | 'desktop_mcp';
+  lastVersionId: string | null;
+  lastMetadataHash: string | null;
+  lastVariablesHash: string | null;
+  lastCheckedAt: string;
+  lastError: string | null;
+}
+
+export interface FigmaChangeProposal {
+  id: string;
+  watchKey: string;
+  fileKey: string;
+  nodeId: string | null;
+  figmaUrl: string;
+  detectionMode: 'rest_versions' | 'desktop_mcp';
+  fromVersionId: string | null;
+  toVersionId: string | null;
+  author: string | null;
+  title: string;
+  summary: string[];
+  diffMarkdown: string;
+  status: 'pending_approval' | 'approved' | 'dismissed';
+  jobId: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface FigmaWatchStatusResponse {
+  configured: boolean;
+  watchEnabled: boolean;
+  intervalMinutes: number;
+  notifyEmail: boolean;
+  figmaUrl: string | null;
+  state: FigmaWatchState | null;
+  proposals: FigmaChangeProposal[];
+  pendingCount: number;
+}
+
+export interface FigmaWatchCheckResponse {
+  status: 'baseline_captured' | 'no_changes' | 'change_detected';
+  state: FigmaWatchState;
+  proposal: FigmaChangeProposal | null;
+  watch: FigmaWatchStatusResponse;
 }
 
 export const ACTIVE_STAGES = new Set<JobStage>([

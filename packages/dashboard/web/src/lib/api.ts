@@ -1,20 +1,40 @@
 import type {
   ApprovalTokenVerifyResponse,
+  AuthConnectionsResponse,
+  ConnectionSummary,
   DashboardConfigResponse,
+  FigmaChangeProposal,
+  FigmaWatchCheckResponse,
+  FigmaWatchStatusResponse,
+  GitHubDevicePollResponse,
+  GitHubDeviceStartResponse,
   JobDetailResponse,
   JobDiffResponse,
   JobEventItem,
   JobSummary,
+  McpOAuthStartResponse,
   McpTestResponse,
   NotificationItem,
   OverviewResponse,
 } from './types';
 
+export class ApiError extends Error {
+  readonly code?: string;
+  readonly status: number;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error ?? `Request failed (${res.status})`);
+    throw new ApiError(data.error ?? `Request failed (${res.status})`, res.status, data.code);
   }
   return data as T;
 }
@@ -32,6 +52,7 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   testMcpServer: (payload: {
+    connectionId?: string;
     url?: string;
     transport?: 'http' | 'stdio';
     authEnvVar?: string;
@@ -41,6 +62,78 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+    }),
+  getAuthConnections: () => fetchJson<AuthConnectionsResponse>('/api/auth/connections'),
+  connectAuth: (payload: {
+    connectionId: string;
+    token: string;
+    verify?: boolean;
+    accountLabel?: string;
+    resourceUrl?: string;
+  }) =>
+    fetchJson<{
+      ok: true;
+      connection: ConnectionSummary;
+      connections: Record<string, ConnectionSummary>;
+      interactiveEnabled: boolean;
+    }>('/api/auth/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  disconnectAuth: (connectionId: string) =>
+    fetchJson<{
+      ok: true;
+      connections: Record<string, ConnectionSummary>;
+      interactiveEnabled: boolean;
+    }>('/api/auth/disconnect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ connectionId }),
+    }),
+  startMcpOAuth: (payload: {
+    connectionId: string;
+    mcpUrl: string;
+    clientId?: string;
+    clientSecret?: string;
+    scopes?: string[];
+  }) =>
+    fetchJson<McpOAuthStartResponse>('/api/auth/mcp/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  startGitHubDeviceFlow: (payload: { clientId: string; scope?: string }) =>
+    fetchJson<GitHubDeviceStartResponse>('/api/auth/github/device/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  pollGitHubDeviceFlow: (flowId: string) =>
+    fetchJson<GitHubDevicePollResponse>('/api/auth/github/device/poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ flowId }),
+    }),
+  getFigmaWatch: () => fetchJson<FigmaWatchStatusResponse>('/api/figma/watch'),
+  checkFigmaWatchNow: () =>
+    fetchJson<FigmaWatchCheckResponse>('/api/figma/watch/check', {
+      method: 'POST',
+    }),
+  approveFigmaProposal: (proposalId: string) =>
+    fetchJson<{
+      proposal: FigmaChangeProposal;
+      job: JobSummary;
+      watch: FigmaWatchStatusResponse;
+    }>(`/api/figma/watch/proposals/${encodeURIComponent(proposalId)}/approve`, {
+      method: 'POST',
+    }),
+  dismissFigmaProposal: (proposalId: string) =>
+    fetchJson<{
+      proposal: FigmaChangeProposal;
+      watch: FigmaWatchStatusResponse;
+    }>(`/api/figma/watch/proposals/${encodeURIComponent(proposalId)}/dismiss`, {
+      method: 'POST',
     }),
   getJobDetail: (jobId: string) =>
     fetchJson<JobDetailResponse>(`/api/jobs/${encodeURIComponent(jobId)}`),

@@ -4,16 +4,18 @@ import {
   Cpu,
   ExternalLink,
   Figma,
-  GitBranch,
+  Github,
   Globe,
   Play,
   Plug,
   Plus,
   Save,
+  ShieldCheck,
   Trash,
   X,
   XCircle,
 } from '@/components/icons';
+import type { AuthTarget } from './ConnectAuthDialog';
 import {
   GlassAccordion,
   GlassAccordionClose,
@@ -25,18 +27,22 @@ import {
   GlassAccordionTrigger,
 } from '@/components/liquid-glass/glass-accordion';
 import { StatusBadge } from '@/components/space-ui/status-badge';
+import { AgentOrb } from '@/components/space-ui/agent-orb';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input, Select } from '@/components/ui/input';
 import { api } from '@/lib/api';
+import { notify } from '@/lib/toast';
 import type {
   DashboardConfig,
   DashboardConfigResponse,
+  FigmaWatchCheckResponse,
+  FigmaWatchStatusResponse,
   McpPreset,
   McpServerConfig,
   McpTestResponse,
 } from '@/lib/types';
-import { cn } from '@/lib/utils';
+import { cn, formatRelativeTime } from '@/lib/utils';
 
 const MCP_PRESETS: Array<{
   preset: McpPreset;
@@ -180,10 +186,27 @@ function ToggleRow({
 
 export interface ConfigSidebarProps {
   configData: DashboardConfigResponse | null;
+  figmaWatch?: FigmaWatchStatusResponse | null;
+  figmaWatchBusy?: boolean;
+  interactiveEnabled?: boolean;
   onConfigSaved: (next: DashboardConfigResponse) => void;
+  onOpenAuth: (target: AuthTarget) => void;
+  onCheckFigmaWatch?: () => Promise<FigmaWatchCheckResponse>;
+  onApproveFigmaProposal?: (proposalId: string) => Promise<void>;
+  onDismissFigmaProposal?: (proposalId: string) => Promise<void>;
 }
 
-export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps) {
+export function ConfigSidebar({
+  configData,
+  figmaWatch,
+  figmaWatchBusy = false,
+  interactiveEnabled = false,
+  onConfigSaved,
+  onOpenAuth,
+  onCheckFigmaWatch,
+  onApproveFigmaProposal,
+  onDismissFigmaProposal,
+}: ConfigSidebarProps) {
   const [draft, setDraft] = React.useState<DashboardConfig | null>(configData?.config ?? null);
   const [dirty, setDirty] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -193,6 +216,10 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
 
   const [testingKey, setTestingKey] = React.useState<string | null>(null);
   const [testResults, setTestResults] = React.useState<Record<string, McpTestResponse>>({});
+  const [watchFeedback, setWatchFeedback] = React.useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
 
   const [addingMcp, setAddingMcp] = React.useState(false);
   const [newServer, setNewServer] = React.useState<{
@@ -261,9 +288,12 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
       setRecipientsInput(updated.config.notifications.email.defaultRecipients.join(', '));
       setDirty(false);
       setStatusMsg({ kind: 'ok', text: 'Saved to .ricstack/config.yaml' });
+      notify.success('Configuration saved', 'Updated .ricstack/config.yaml');
       onConfigSaved(updated);
     } catch (err) {
-      setStatusMsg({ kind: 'err', text: (err as Error).message });
+      const msg = (err as Error).message;
+      setStatusMsg({ kind: 'err', text: msg });
+      notify.error('Failed to save config', msg);
     } finally {
       setSaving(false);
     }
@@ -275,17 +305,35 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
     setRecipientsInput(configData.config.notifications.email.defaultRecipients.join(', '));
     setDirty(false);
     setStatusMsg(null);
+    notify.info('Changes discarded', 'Restored saved .ricstack/config.yaml values');
   };
 
   const runProbe = async (
     key: string,
-    payload: { url?: string; transport?: 'http' | 'stdio'; authEnvVar?: string },
+    payload: {
+      connectionId?: string;
+      url?: string;
+      transport?: 'http' | 'stdio';
+      authEnvVar?: string;
+    },
   ) => {
     setTestingKey(key);
     try {
       const res = await api.testMcpServer(payload);
       setTestResults((prev) => ({ ...prev, [key]: res }));
+      if (res.ok) {
+        notify.success(
+          `${res.serverInfo?.name ?? 'MCP server'} connected`,
+          `${res.toolsCount} tool${res.toolsCount === 1 ? '' : 's'} ready · ${res.latencyMs}ms`,
+        );
+      } else {
+        notify.error(
+          res.authRequired ? 'Authentication required' : 'MCP connection failed',
+          res.error ?? 'Could not reach MCP server.',
+        );
+      }
     } catch (err) {
+      const msg = (err as Error).message;
       setTestResults((prev) => ({
         ...prev,
         [key]: {
@@ -293,9 +341,10 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
           latencyMs: 0,
           toolsCount: 0,
           toolNames: [],
-          error: (err as Error).message,
+          error: msg,
         },
       }));
+      notify.error('MCP test failed', msg);
     } finally {
       setTestingKey(null);
     }
@@ -367,6 +416,7 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
     mutateDraft((d) => {
       d.mcp.servers.push(entry);
     });
+    notify.info('MCP server added', `${entry.name} — click Save Config to persist.`);
     setAddingMcp(false);
     setNewServer({
       id: '',
@@ -385,7 +435,17 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
     [draft?.figma.designUrl],
   );
   const envStatus = configData?.envStatus ?? {};
+  const connections = configData?.connections ?? {};
   const enabledMcpCount = (draft?.mcp.servers ?? []).filter((s) => s.enabled).length;
+  const figmaConn = connections['figma-mcp'];
+  const githubConn = connections.github;
+  const openaiConn = connections.openai;
+  const anthropicConn = connections.anthropic;
+  const geminiConn = connections.gemini;
+  const mailmooseConn = connections.mailmoose;
+  const isFigmaDesktop = Boolean(
+    draft?.figma.mcpUrl.includes('127.0.0.1') || draft?.figma.mcpUrl.includes('localhost'),
+  );
 
   const saveBar = (
     <div className="mt-2 space-y-2 border-t border-border/70 pt-2.5">
@@ -490,24 +550,9 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
                         })
                       }
                     />
-                    {figmaPreview && (
-                      <div
-                        className={cn(
-                          'rounded-md border px-2 py-1 text-[10px]',
-                          figmaPreview.valid
-                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
-                            : 'border-rose-500/35 bg-rose-500/10 text-rose-500 dark:text-rose-300',
-                        )}
-                      >
-                        {figmaPreview.valid ? (
-                          <span className="inline-flex flex-wrap items-center gap-1.5 font-mono">
-                            <CheckCircle2 className="h-3 w-3 shrink-0" weight="Filled" />
-                            <span>key:{figmaPreview.fileKey}</span>
-                            {figmaPreview.nodeId && <span>node:{figmaPreview.nodeId}</span>}
-                          </span>
-                        ) : (
-                          <span>{figmaPreview.error}</span>
-                        )}
+                    {figmaPreview && !figmaPreview.valid && (
+                      <div className="rounded-md border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-500 dark:text-rose-300">
+                        <span>{figmaPreview.error}</span>
                       </div>
                     )}
                   </div>
@@ -565,31 +610,218 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
                     className="font-mono text-[11px]"
                   />
 
-                  <div className="flex items-center justify-between gap-2">
-                    <Badge variant="outline" className="font-mono text-[10px]">
-                      FIGMA_ACCESS_TOKEN: {envStatus.FIGMA_ACCESS_TOKEN ? 'set' : 'unset'}
-                    </Badge>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={testingKey === '__figma__'}
-                      onClick={() =>
-                        void runProbe('__figma__', {
-                          url: draft.figma.mcpUrl,
-                          transport: 'http',
-                          authEnvVar: draft.figma.mcpUrl.includes('mcp.figma.com')
-                            ? 'FIGMA_ACCESS_TOKEN'
-                            : undefined,
-                        })
-                      }
-                    >
-                      <Play className="h-3 w-3" />
-                      {testingKey === '__figma__' ? 'Testing...' : 'Test MCP'}
-                    </Button>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      {isFigmaDesktop ? (
+                        <Badge variant="success" className="text-[10px]">
+                          Desktop · No auth
+                        </Badge>
+                      ) : figmaConn?.connected ? (
+                        <Badge variant="success" className="max-w-[140px] truncate text-[10px]">
+                          {figmaConn.accountLabel ??
+                            (figmaConn.method === 'oauth' ? 'OAuth connected' : 'Connected')}
+                        </Badge>
+                      ) : (
+                        <Badge variant="warning" className="text-[10px]">
+                          Sign in required
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {!isFigmaDesktop && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant={figmaConn?.connected ? 'outline' : 'default'}
+                          onClick={() =>
+                            onOpenAuth({
+                              connectionId: 'figma-mcp',
+                              title: 'Figma MCP',
+                              kind: 'figma',
+                              mcpUrl: draft.figma.mcpUrl,
+                              summary: figmaConn,
+                            })
+                          }
+                        >
+                          <ShieldCheck className="h-3 w-3" />
+                          {figmaConn?.connected ? 'Manage' : 'Connect'}
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={testingKey === '__figma__'}
+                        onClick={() =>
+                          void runProbe('__figma__', {
+                            connectionId: 'figma-mcp',
+                            url: draft.figma.mcpUrl,
+                            transport: 'http',
+                            authEnvVar: draft.figma.mcpUrl.includes('mcp.figma.com')
+                              ? 'FIGMA_ACCESS_TOKEN'
+                              : undefined,
+                          })
+                        }
+                      >
+                        <Play className="h-3 w-3" />
+                        {testingKey === '__figma__' ? 'Testing...' : 'Test'}
+                      </Button>
+                    </div>
                   </div>
 
                   {testResults.__figma__ && <McpProbeBadge result={testResults.__figma__} />}
+
+                  <div className="h-px bg-border/70" />
+
+                  {/* Figma Design-Change Watcher */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        Design Drift Watcher
+                      </span>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={figmaWatchBusy || !draft.figma.designUrl || !onCheckFigmaWatch}
+                        onClick={async () => {
+                          if (!onCheckFigmaWatch) return;
+                          setWatchFeedback(null);
+                          try {
+                            const res = await onCheckFigmaWatch();
+                            if (res.status === 'baseline_captured') {
+                              const msg =
+                                'Baseline captured. Future edits will trigger an approval prompt.';
+                              setWatchFeedback({ kind: 'ok', text: msg });
+                              notify.success('Figma baseline captured', msg);
+                            } else if (res.status === 'change_detected') {
+                              const msg = `Change detected: ${res.proposal?.title ?? 'review proposal below'}`;
+                              setWatchFeedback({ kind: 'ok', text: msg });
+                            } else {
+                              setWatchFeedback({
+                                kind: 'ok',
+                                text: 'No changes since last baseline.',
+                              });
+                              notify.info('Figma up to date', 'No design changes since last check.');
+                            }
+                          } catch (err) {
+                            const msg = (err as Error).message;
+                            setWatchFeedback({ kind: 'err', text: msg });
+                            notify.error('Figma check failed', msg);
+                          }
+                        }}
+                      >
+                        {figmaWatchBusy ? (
+                          <>
+                            <AgentOrb state="searching" orbSize={20} active />
+                            Checking...
+                          </>
+                        ) : (
+                          'Check Now'
+                        )}
+                      </Button>
+                    </div>
+
+                    <ToggleRow
+                      label="Auto-check Figma file"
+                      description="Ask for approval whenever you edit the design"
+                      checked={Boolean(draft.figma.watch?.enabled)}
+                      onChange={(next) =>
+                        mutateDraft((d) => {
+                          d.figma.watch = {
+                            enabled: next,
+                            intervalMinutes: d.figma.watch?.intervalMinutes ?? 10,
+                            notifyEmail: d.figma.watch?.notifyEmail ?? false,
+                          };
+                        })
+                      }
+                    />
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-muted-foreground">Check every</span>
+                      <Select
+                        value={String(draft.figma.watch?.intervalMinutes ?? 10)}
+                        onChange={(e) =>
+                          mutateDraft((d) => {
+                            d.figma.watch = {
+                              enabled: d.figma.watch?.enabled ?? false,
+                              intervalMinutes: Number(e.target.value) || 10,
+                              notifyEmail: d.figma.watch?.notifyEmail ?? false,
+                            };
+                          })
+                        }
+                        className="h-7 w-24 text-[11px]"
+                      >
+                        <option value="5">5 min</option>
+                        <option value="10">10 min</option>
+                        <option value="30">30 min</option>
+                        <option value="60">60 min</option>
+                      </Select>
+                    </div>
+
+                    {figmaWatch?.state && (
+                      <div className="rounded-md border border-border/70 bg-background/60 px-2.5 py-1.5 font-mono text-[10px] text-muted-foreground">
+                        <div>
+                          Baseline:{' '}
+                          <span className="text-foreground">
+                            {figmaWatch.state.lastVersionId?.slice(0, 12) ?? 'captured'}
+                          </span>{' '}
+                          ({figmaWatch.state.lastSource === 'rest_versions' ? 'REST' : 'Desktop MCP'})
+                        </div>
+                        <div>Checked {formatRelativeTime(figmaWatch.state.lastCheckedAt)}</div>
+                        {figmaWatch.state.lastError && (
+                          <div className="mt-0.5 text-rose-400">{figmaWatch.state.lastError}</div>
+                        )}
+                      </div>
+                    )}
+
+                    {watchFeedback && (
+                      <div
+                        className={cn(
+                          'rounded-md border px-2 py-1 text-[10px]',
+                          watchFeedback.kind === 'ok'
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+                            : 'border-rose-500/35 bg-rose-500/10 text-rose-500 dark:text-rose-300',
+                        )}
+                      >
+                        {watchFeedback.text}
+                      </div>
+                    )}
+
+                    {(figmaWatch?.proposals ?? [])
+                      .filter((p) => p.status === 'pending_approval')
+                      .slice(0, 2)
+                      .map((p) => (
+                        <div
+                          key={p.id}
+                          className="space-y-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px]"
+                        >
+                          <div className="font-semibold text-foreground">{p.title}</div>
+                          <ul className="space-y-0.5 text-[10px] text-muted-foreground">
+                            {p.summary.slice(0, 3).map((s, idx) => (
+                              <li key={idx}>• {s}</li>
+                            ))}
+                          </ul>
+                          <div className="flex items-center justify-end gap-1.5 pt-1">
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              onClick={() => void onDismissFigmaProposal?.(p.id)}
+                            >
+                              Dismiss
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              onClick={() => void onApproveFigmaProposal?.(p.id)}
+                            >
+                              Approve &amp; Run
+                            </Button>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
 
                   {saveBar}
                 </div>
@@ -717,7 +949,7 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
                         </div>
                       )}
                       <Input
-                        placeholder="Auth Env Var (e.g. LINEAR_API_KEY)"
+                        placeholder="Optional env var fallback (or sign in via Connect)"
                         value={newServer.authEnvVar}
                         onChange={(e) =>
                           setNewServer((s) => ({ ...s, authEnvVar: e.target.value }))
@@ -745,7 +977,14 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
                     <div className="space-y-1.5">
                       {draft.mcp.servers.map((srv) => {
                         const probe = testResults[srv.id];
-                        const authOk = srv.authEnvVar ? Boolean(envStatus[srv.authEnvVar]) : true;
+                        const connId = `mcp:${srv.id}`;
+                        const conn = connections[connId];
+                        const isLocal = Boolean(
+                          srv.url?.includes('127.0.0.1') || srv.url?.includes('localhost'),
+                        );
+                        const needsAuth =
+                          Boolean(probe?.authRequired) ||
+                          (srv.transport === 'http' && !isLocal && !conn?.connected);
                         return (
                           <div
                             key={srv.id}
@@ -768,17 +1007,18 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
                               <button
                                 type="button"
                                 aria-label={`Remove ${srv.name}`}
-                                onClick={() =>
+                                onClick={() => {
                                   mutateDraft((d) => {
                                     d.mcp.servers = d.mcp.servers.filter((s) => s.id !== srv.id);
-                                  })
-                                }
+                                  });
+                                  notify.info('MCP server removed', `${srv.name} — save config to apply.`);
+                                }}
                                 className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-rose-400 cursor-pointer"
                               >
                                 <Trash className="h-3 w-3" />
                               </button>
                             </div>
-                            <div className="flex items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
                               <div className="flex flex-wrap items-center gap-1">
                                 <button
                                   type="button"
@@ -792,31 +1032,59 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
                                 >
                                   {srv.enabled ? '● On' : '○ Off'}
                                 </button>
-                                {srv.authEnvVar && (
-                                  <Badge
-                                    variant={authOk ? 'success' : 'warning'}
-                                    className="font-mono text-[9px]"
-                                  >
-                                    {srv.authEnvVar}
+                                {conn?.connected ? (
+                                  <Badge variant="success" className="max-w-[110px] truncate text-[9px]">
+                                    {conn.accountLabel ??
+                                      (conn.method === 'oauth' ? 'OAuth' : 'Connected')}
                                   </Badge>
-                                )}
+                                ) : srv.transport === 'http' && !isLocal ? (
+                                  <Badge variant="outline" className="text-[9px]">
+                                    Not signed in
+                                  </Badge>
+                                ) : null}
                               </div>
-                              <Button
-                                type="button"
-                                size="xs"
-                                variant="outline"
-                                disabled={testingKey === srv.id}
-                                onClick={() =>
-                                  void runProbe(srv.id, {
-                                    url: srv.url,
-                                    transport: srv.transport,
-                                    authEnvVar: srv.authEnvVar,
-                                  })
-                                }
-                              >
-                                <Play className="h-2.5 w-2.5" />
-                                {testingKey === srv.id ? '...' : 'Test'}
-                              </Button>
+                              <div className="flex items-center gap-1">
+                                {srv.transport === 'http' && (
+                                  <Button
+                                    type="button"
+                                    size="xs"
+                                    variant={needsAuth ? 'default' : 'outline'}
+                                    onClick={() =>
+                                      onOpenAuth({
+                                        connectionId: connId,
+                                        title: srv.name,
+                                        kind:
+                                          srv.preset === 'figma-remote' ||
+                                          srv.url?.includes('mcp.figma.com')
+                                            ? 'figma'
+                                            : 'mcp',
+                                        mcpUrl: srv.url,
+                                        summary: conn,
+                                      })
+                                    }
+                                  >
+                                    <ShieldCheck className="h-2.5 w-2.5" />
+                                    {conn?.connected ? 'Auth' : 'Connect'}
+                                  </Button>
+                                )}
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={testingKey === srv.id}
+                                  onClick={() =>
+                                    void runProbe(srv.id, {
+                                      connectionId: connId,
+                                      url: srv.url,
+                                      transport: srv.transport,
+                                      authEnvVar: srv.authEnvVar,
+                                    })
+                                  }
+                                >
+                                  <Play className="h-2.5 w-2.5" />
+                                  {testingKey === srv.id ? '...' : 'Test'}
+                                </Button>
+                              </div>
                             </div>
                             {probe && <McpProbeBadge result={probe} />}
                           </div>
@@ -885,7 +1153,7 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
           {/* 3. GITHUB */}
           <GlassAccordionItem value="github">
             <GlassAccordionTrigger className="h-11 gap-2.5 px-4 text-[15px]">
-              <GitBranch className="h-4.5 w-4.5 shrink-0" />
+              <Github className="h-4.5 w-4.5 shrink-0" />
               <span>GitHub</span>
             </GlassAccordionTrigger>
             <GlassAccordionContent className="w-[min(21rem,82vw)] max-h-[68vh] overflow-y-auto p-4 text-xs">
@@ -893,9 +1161,46 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
                 <p className="text-muted-foreground">Loading configuration...</p>
               ) : (
                 <div className="space-y-3">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                    <GitBranch className="h-3.5 w-3.5" />
-                    GitHub Repository &amp; Delivery
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <Github className="h-3.5 w-3.5" />
+                      GitHub &amp; Accounts
+                    </span>
+                    <StatusBadge
+                      tone={interactiveEnabled ? 'success' : 'neutral'}
+                      label={interactiveEnabled ? 'Live' : 'Read-only'}
+                    />
+                  </div>
+
+                  {/* Direct Account Connections (Zero Env Vars) */}
+                  <div className="space-y-1.5 rounded-lg border border-border/80 bg-background/60 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-semibold text-foreground">GitHub Account</div>
+                        <div className="truncate text-[10px] text-muted-foreground">
+                          {githubConn?.connected
+                            ? githubConn.accountLabel ??
+                              (githubConn.source === 'env' ? 'Via GITHUB_TOKEN' : 'Connected')
+                            : 'Sign in to unlock Ghost live delivery'}
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant={githubConn?.connected ? 'outline' : 'default'}
+                        onClick={() =>
+                          onOpenAuth({
+                            connectionId: 'github',
+                            title: 'GitHub',
+                            kind: 'github',
+                            summary: githubConn,
+                          })
+                        }
+                      >
+                        <ShieldCheck className="h-3 w-3" />
+                        {githubConn?.connected ? 'Manage' : 'Connect'}
+                      </Button>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 gap-1.5">
@@ -983,21 +1288,74 @@ export function ConfigSidebar({ configData, onConfigSaved }: ConfigSidebarProps)
 
                   <div className="h-px bg-border/70" />
 
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                      Environment Secrets
+                      Connected Provider Vault
                     </div>
-                    {Object.entries(envStatus).map(([key, isSet]) => (
-                      <div
-                        key={key}
-                        className="flex items-center justify-between rounded-md border border-border/70 bg-background/60 px-2 py-1 font-mono text-[10px]"
-                      >
-                        <span className="truncate text-foreground">{key}</span>
-                        <Badge variant={isSet ? 'success' : 'outline'} className="text-[9px]">
-                          {isSet ? 'set' : 'missing'}
-                        </Badge>
-                      </div>
-                    ))}
+                    {[
+                      {
+                        id: 'openai',
+                        label: 'OpenAI Models',
+                        kind: 'openai' as const,
+                        conn: openaiConn,
+                        envSet: Boolean(envStatus.OPENAI_API_KEY),
+                      },
+                      {
+                        id: 'anthropic',
+                        label: 'Anthropic (Claude)',
+                        kind: 'anthropic' as const,
+                        conn: anthropicConn,
+                        envSet: Boolean(envStatus.ANTHROPIC_API_KEY),
+                      },
+                      {
+                        id: 'gemini',
+                        label: 'Google Gemini',
+                        kind: 'gemini' as const,
+                        conn: geminiConn,
+                        envSet: Boolean(envStatus.GEMINI_API_KEY),
+                      },
+                      {
+                        id: 'mailmoose',
+                        label: 'MailMoose Email',
+                        kind: 'mailmoose' as const,
+                        conn: mailmooseConn,
+                        envSet: Boolean(envStatus.MAILMOOSE_API_KEY),
+                      },
+                    ].map((item) => {
+                      const isConnected = Boolean(item.conn?.connected || item.envSet);
+                      return (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-background/60 px-2.5 py-1.5 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-foreground">{item.label}</div>
+                            <div className="truncate text-[10px] text-muted-foreground">
+                              {item.conn?.connected
+                                ? item.conn.accountLabel ?? `Connected (${item.conn.source})`
+                                : item.envSet
+                                  ? 'Connected via env'
+                                  : 'Not connected'}
+                            </div>
+                          </div>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant={isConnected ? 'outline' : 'default'}
+                            onClick={() =>
+                              onOpenAuth({
+                                connectionId: item.id,
+                                title: item.label,
+                                kind: item.kind,
+                                summary: item.conn,
+                              })
+                            }
+                          >
+                            {isConnected ? 'Manage' : 'Connect'}
+                          </Button>
+                        </div>
+                      );
+                    })}
                   </div>
 
                   {saveBar}

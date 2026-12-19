@@ -30,6 +30,23 @@ export class ArtifactStore {
     return this.writeText(jobId, relativePath, `${JSON.stringify(data, null, 2)}\n`);
   }
 
+  writeBinary(jobId: string, relativePath: string, data: Buffer): string {
+    const jobDir = this.getJobDir(jobId);
+    const fullPath = assertWithinDirectory(jobDir, relativePath);
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    const tmpPath = `${fullPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, data);
+    fs.renameSync(tmpPath, fullPath);
+    return fullPath;
+  }
+
+  readBinary(jobId: string, relativePath: string): Buffer | null {
+    const jobDir = this.getJobDir(jobId);
+    const fullPath = assertWithinDirectory(jobDir, relativePath);
+    if (!fs.existsSync(fullPath)) return null;
+    return fs.readFileSync(fullPath);
+  }
+
   readText(jobId: string, relativePath: string): string | null {
     const jobDir = this.getJobDir(jobId);
     const fullPath = assertWithinDirectory(jobDir, relativePath);

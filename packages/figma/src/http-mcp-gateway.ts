@@ -72,6 +72,19 @@ function extractMcpText(result: any): string {
   return JSON.stringify(result, null, 2);
 }
 
+function extractMcpImage(result: any): { mimeType: string; base64: string } | null {
+  if (!Array.isArray(result?.content)) return null;
+  for (const block of result.content) {
+    if (block?.type === 'image' && typeof block.data === 'string' && block.data.length > 0) {
+      return {
+        mimeType: typeof block.mimeType === 'string' ? block.mimeType : 'image/png',
+        base64: block.data,
+      };
+    }
+  }
+  return null;
+}
+
 /**
  * Streamable HTTP MCP client supporting both Figma Desktop (`http://127.0.0.1:3845/mcp`)
  * and remote Figma MCP (`https://mcp.figma.com/mcp`) using native `fetch` (zero extra deps).
@@ -206,11 +219,26 @@ export class HttpFigmaMcpGateway implements FigmaMcpGateway {
       variableDefs = null;
     }
 
+    let screenshot: { mimeType: string; base64: string } | null = null;
+    try {
+      await this.ensureInitialized();
+      const rawShot = await this.rpc('tools/call', {
+        name: 'get_screenshot',
+        arguments: toolArgs,
+      });
+      if (!rawShot?.isError) {
+        screenshot = extractMcpImage(rawShot);
+      }
+    } catch {
+      screenshot = null;
+    }
+
     return {
       ref,
       designContext,
       metadata,
       variableDefs,
+      screenshot,
     };
   }
 }

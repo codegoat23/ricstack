@@ -37,6 +37,7 @@ export function parseFigmaDesignUrl(rawUrl: string): ParsedFigmaDesignUrl {
 
 export interface McpProbeOptions {
   url: string;
+  accessToken?: string;
   authEnvVar?: string;
   headers?: Record<string, string>;
   timeoutMs?: number;
@@ -50,6 +51,9 @@ export interface McpProbeResult {
   toolsCount: number;
   toolNames: string[];
   error?: string;
+  httpStatus?: number;
+  authRequired?: boolean;
+  wwwAuthenticate?: string;
 }
 
 interface JsonRpcResponse {
@@ -118,11 +122,15 @@ export async function probeHttpMcpServer(options: McpProbeOptions): Promise<McpP
     };
   }
 
-  const token = options.authEnvVar ? process.env[options.authEnvVar] : undefined;
+  const token =
+    options.accessToken?.trim() ||
+    (options.authEnvVar ? process.env[options.authEnvVar]?.trim() : undefined);
   if (token) redactor.register(token);
 
   let sessionId: string | null = null;
   let nextId = 1;
+  let lastHttpStatus: number | undefined;
+  let lastWwwAuthenticate: string | undefined;
 
   const rpc = async (
     method: string,
@@ -164,6 +172,9 @@ export async function probeHttpMcpServer(options: McpProbeOptions): Promise<McpP
       }
 
       if (!res.ok) {
+        lastHttpStatus = res.status;
+        const wwwAuth = res.headers.get('www-authenticate');
+        if (wwwAuth) lastWwwAuthenticate = wwwAuth;
         const errText = await res.text().catch(() => '');
         throw new Error(`HTTP ${res.status}: ${redactor.redact(errText.slice(0, 220))}`);
       }
@@ -220,12 +231,16 @@ export async function probeHttpMcpServer(options: McpProbeOptions): Promise<McpP
       toolNames,
     };
   } catch (err) {
+    const authRequired = lastHttpStatus === 401 || lastHttpStatus === 403;
     return {
       ok: false,
       latencyMs: Date.now() - started,
       toolsCount: 0,
       toolNames: [],
       error: redactor.redact((err as Error).message),
+      ...(lastHttpStatus !== undefined ? { httpStatus: lastHttpStatus } : {}),
+      ...(authRequired ? { authRequired: true } : {}),
+      ...(lastWwwAuthenticate ? { wwwAuthenticate: lastWwwAuthenticate } : {}),
     };
   }
 }

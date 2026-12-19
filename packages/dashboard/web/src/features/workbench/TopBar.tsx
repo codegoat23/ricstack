@@ -48,15 +48,22 @@ export function TopBar({
             {overview?.projectName ?? 'workspace'}
           </span>
         </div>
-        <StatusBadge
-          tone={connected ? 'success' : 'waiting'}
-          pulse={connected}
-          label={connected ? 'SSE Live' : 'Reconnecting'}
-          className="hidden sm:inline-flex"
-        />
+        {connected ? (
+          <StatusBadge
+            tone="success"
+            pulse
+            label="SSE Live"
+            className="hidden sm:inline-flex"
+          />
+        ) : (
+          <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+            <AgentOrb state="connecting" orbSize={20} active />
+            Reconnecting
+          </span>
+        )}
         {activeCount > 0 && (
           <span className="hidden md:inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
-            <AgentOrb active size="sm" />
+            <AgentOrb state="working" orbSize={20} active />
             {activeCount} running
           </span>
         )}

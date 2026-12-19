@@ -8,6 +8,7 @@
   "references": [
     { "path": "../core" },
     { "path": "../execution" },
+    { "path": "../figma" },
     { "path": "../persistence" },
     { "path": "../notifications" },
     { "path": "../orchestrator" }

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -8,6 +9,10 @@ import {
   isWaitingStage,
   type ApprovalCheckpoint,
   type ApprovalTokenRecord,
+  type FigmaBaselineSnapshot,
+  type FigmaChangeProposalRecord,
+  type FigmaChangeProposalStatus,
+  type FigmaWatchStateRecord,
   type HumanApprovalAction,
   type JobEvent,
   type JobRecord,
@@ -129,6 +134,44 @@ function rowToNotification(row: Record<string, any>): NotificationLogRecord {
     status: row.status as 'sent' | 'failed',
     errorMessage: row.error_message ?? null,
     createdAt: row.created_at,
+  };
+}
+
+function rowToFigmaWatchState(row: Record<string, any>): FigmaWatchStateRecord {
+  return {
+    watchKey: row.watch_key,
+    fileKey: row.file_key,
+    nodeId: row.node_id ?? null,
+    figmaUrl: row.figma_url,
+    lastSource: row.last_source as 'rest_versions' | 'desktop_mcp',
+    lastVersionId: row.last_version_id ?? null,
+    lastMetadataHash: row.last_metadata_hash ?? null,
+    lastVariablesHash: row.last_variables_hash ?? null,
+    baseline: JSON.parse(row.baseline_json) as FigmaBaselineSnapshot,
+    lastCheckedAt: row.last_checked_at,
+    lastError: row.last_error ?? null,
+  };
+}
+
+function rowToFigmaChangeProposal(row: Record<string, any>): FigmaChangeProposalRecord {
+  return {
+    id: row.id,
+    watchKey: row.watch_key,
+    fileKey: row.file_key,
+    nodeId: row.node_id ?? null,
+    figmaUrl: row.figma_url,
+    detectionMode: row.detection_mode as 'rest_versions' | 'desktop_mcp',
+    fromVersionId: row.from_version_id ?? null,
+    toVersionId: row.to_version_id ?? null,
+    author: row.author ?? null,
+    title: row.title,
+    summary: JSON.parse(row.summary_json || '[]') as string[],
+    diffMarkdown: row.diff_markdown,
+    nextBaseline: JSON.parse(row.next_baseline_json) as FigmaBaselineSnapshot,
+    status: row.status as FigmaChangeProposalStatus,
+    jobId: row.job_id ?? null,
+    createdAt: row.created_at,
+    resolvedAt: row.resolved_at ?? null,
   };
 }
 
@@ -311,6 +354,46 @@ const MIGRATIONS: Array<{ version: number; disableFk?: boolean; sql: string }> =
 
       CREATE INDEX IF NOT EXISTS idx_approval_tokens_job ON approval_tokens(job_id);
       CREATE INDEX IF NOT EXISTS idx_notification_log_job ON notification_log(job_id);
+    `,
+  },
+  {
+    version: 3,
+    sql: `
+      CREATE TABLE IF NOT EXISTS figma_watch_state (
+        watch_key TEXT PRIMARY KEY,
+        file_key TEXT NOT NULL,
+        node_id TEXT,
+        figma_url TEXT NOT NULL,
+        last_source TEXT NOT NULL,
+        last_version_id TEXT,
+        last_metadata_hash TEXT,
+        last_variables_hash TEXT,
+        baseline_json TEXT NOT NULL,
+        last_checked_at TEXT NOT NULL,
+        last_error TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS figma_change_proposals (
+        id TEXT PRIMARY KEY,
+        watch_key TEXT NOT NULL,
+        file_key TEXT NOT NULL,
+        node_id TEXT,
+        figma_url TEXT NOT NULL,
+        detection_mode TEXT NOT NULL,
+        from_version_id TEXT,
+        to_version_id TEXT,
+        author TEXT,
+        title TEXT NOT NULL,
+        summary_json TEXT NOT NULL,
+        diff_markdown TEXT NOT NULL,
+        next_baseline_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending_approval',
+        job_id TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_figma_proposals_status ON figma_change_proposals(status, created_at DESC);
     `,
   },
 ];
@@ -922,5 +1005,121 @@ export class SqlitePersistenceStore implements PersistenceStore {
           .all(jobId) as Array<Record<string, any>>)
       : (db.prepare('SELECT * FROM notification_log ORDER BY id ASC').all() as Array<Record<string, any>>);
     return rows.map(rowToNotification);
+  }
+
+  async getFigmaWatchState(watchKey: string): Promise<FigmaWatchStateRecord | null> {
+    const db = this.getDb();
+    const row = db
+      .prepare('SELECT * FROM figma_watch_state WHERE watch_key = ?')
+      .get(watchKey) as Record<string, any> | undefined;
+    return row ? rowToFigmaWatchState(row) : null;
+  }
+
+  async upsertFigmaWatchState(state: FigmaWatchStateRecord): Promise<FigmaWatchStateRecord> {
+    const db = this.getDb();
+    db.prepare(
+      `INSERT INTO figma_watch_state (
+         watch_key, file_key, node_id, figma_url, last_source,
+         last_version_id, last_metadata_hash, last_variables_hash,
+         baseline_json, last_checked_at, last_error
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(watch_key) DO UPDATE SET
+         file_key = excluded.file_key,
+         node_id = excluded.node_id,
+         figma_url = excluded.figma_url,
+         last_source = excluded.last_source,
+         last_version_id = excluded.last_version_id,
+         last_metadata_hash = excluded.last_metadata_hash,
+         last_variables_hash = excluded.last_variables_hash,
+         baseline_json = excluded.baseline_json,
+         last_checked_at = excluded.last_checked_at,
+         last_error = excluded.last_error`,
+    ).run(
+      state.watchKey,
+      state.fileKey,
+      state.nodeId,
+      state.figmaUrl,
+      state.lastSource,
+      state.lastVersionId,
+      state.lastMetadataHash,
+      state.lastVariablesHash,
+      JSON.stringify(state.baseline),
+      state.lastCheckedAt,
+      state.lastError,
+    );
+    return (await this.getFigmaWatchState(state.watchKey))!;
+  }
+
+  async createFigmaChangeProposal(
+    proposal: Omit<FigmaChangeProposalRecord, 'id' | 'status' | 'jobId' | 'createdAt' | 'resolvedAt'>,
+  ): Promise<FigmaChangeProposalRecord> {
+    const db = this.getDb();
+    const id = `figma-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const createdAt = nowIso();
+    db.prepare(
+      `INSERT INTO figma_change_proposals (
+         id, watch_key, file_key, node_id, figma_url, detection_mode,
+         from_version_id, to_version_id, author, title, summary_json,
+         diff_markdown, next_baseline_json, status, job_id, created_at, resolved_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', NULL, ?, NULL)`,
+    ).run(
+      id,
+      proposal.watchKey,
+      proposal.fileKey,
+      proposal.nodeId,
+      proposal.figmaUrl,
+      proposal.detectionMode,
+      proposal.fromVersionId,
+      proposal.toVersionId,
+      proposal.author,
+      proposal.title,
+      JSON.stringify(proposal.summary),
+      proposal.diffMarkdown,
+      JSON.stringify(proposal.nextBaseline),
+      createdAt,
+    );
+    return (await this.getFigmaChangeProposal(id))!;
+  }
+
+  async getFigmaChangeProposal(id: string): Promise<FigmaChangeProposalRecord | null> {
+    const db = this.getDb();
+    const row = db
+      .prepare('SELECT * FROM figma_change_proposals WHERE id = ?')
+      .get(id) as Record<string, any> | undefined;
+    return row ? rowToFigmaChangeProposal(row) : null;
+  }
+
+  async listFigmaChangeProposals(
+    filter: { status?: FigmaChangeProposalStatus; limit?: number } = {},
+  ): Promise<FigmaChangeProposalRecord[]> {
+    const db = this.getDb();
+    const limit = Math.max(1, Math.min(100, filter.limit ?? 30));
+    const rows = filter.status
+      ? (db
+          .prepare(
+            'SELECT * FROM figma_change_proposals WHERE status = ? ORDER BY created_at DESC LIMIT ?',
+          )
+          .all(filter.status, limit) as Array<Record<string, any>>)
+      : (db
+          .prepare('SELECT * FROM figma_change_proposals ORDER BY created_at DESC LIMIT ?')
+          .all(limit) as Array<Record<string, any>>);
+    return rows.map(rowToFigmaChangeProposal);
+  }
+
+  async resolveFigmaChangeProposal(
+    id: string,
+    status: 'approved' | 'dismissed',
+    jobId: string | null = null,
+  ): Promise<FigmaChangeProposalRecord | null> {
+    const db = this.getDb();
+    const existing = await this.getFigmaChangeProposal(id);
+    if (!existing) return null;
+    const resolvedAt = nowIso();
+    db.prepare(
+      `UPDATE figma_change_proposals
+       SET status = ?, job_id = ?, resolved_at = ?
+       WHERE id = ?`,
+    ).run(status, jobId, resolvedAt, id);
+    return this.getFigmaChangeProposal(id);
   }
 }

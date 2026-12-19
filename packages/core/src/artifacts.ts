@@ -150,6 +150,18 @@ export function renderArchitectureMarkdown(
     '',
     '## Verification Plan',
     bullets(output.verificationPlan),
+    ...(output.milestones && output.milestones.length > 0
+      ? [
+          '',
+          '## Build Milestones',
+          output.milestones
+            .map(
+              (m, idx) =>
+                `### ${idx + 1}. ${m.id} — ${m.title}\n${m.goal}\n${m.deliverables.map((d) => `- ${d}`).join('\n')}\n- **Verification:** ${m.verification}`,
+            )
+            .join('\n\n'),
+        ]
+      : []),
     '',
     '## Risks & Mitigations',
     bullets(output.risks),

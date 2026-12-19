@@ -11,7 +11,7 @@ runCli(process.argv.slice(2), {
       orchestrator = await createLiveOrchestrator(ws);
     } catch {
       console.warn(
-        'Starting dashboard in read-only/token-verify mode (set GITHUB_TOKEN to enable live submissions & orchestration).',
+        'Starting dashboard without active GitHub credentials (connect GitHub inside the dashboard to unlock live submissions & orchestration).',
       );
     }
 
@@ -20,7 +20,15 @@ runCli(process.argv.slice(2), {
       artifacts: ws.artifacts,
       projectName: ws.config.project.name,
       repoRoot,
+      vault: ws.vault,
       orchestrator,
+      rebuildOrchestrator: async () => {
+        try {
+          return await createLiveOrchestrator(ws);
+        } catch {
+          return undefined;
+        }
+      },
       tokenService: ws.tokenService,
       port,
     });

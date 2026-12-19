@@ -1,6 +1,9 @@
 import type {
   ApprovalCheckpoint,
   ApprovalTokenRecord,
+  FigmaChangeProposalRecord,
+  FigmaChangeProposalStatus,
+  FigmaWatchStateRecord,
   HumanApprovalAction,
   JobEvent,
   JobRecord,
@@ -86,4 +89,20 @@ export interface PersistenceStore {
   hasNotificationKey(idempotencyKey: string): Promise<boolean>;
   recordNotification(record: Omit<NotificationLogRecord, 'id'>): Promise<NotificationLogRecord>;
   listNotifications(jobId?: string): Promise<NotificationLogRecord[]>;
+
+  getFigmaWatchState(watchKey: string): Promise<FigmaWatchStateRecord | null>;
+  upsertFigmaWatchState(state: FigmaWatchStateRecord): Promise<FigmaWatchStateRecord>;
+  createFigmaChangeProposal(
+    proposal: Omit<FigmaChangeProposalRecord, 'id' | 'status' | 'jobId' | 'createdAt' | 'resolvedAt'>,
+  ): Promise<FigmaChangeProposalRecord>;
+  getFigmaChangeProposal(id: string): Promise<FigmaChangeProposalRecord | null>;
+  listFigmaChangeProposals(filter?: {
+    status?: FigmaChangeProposalStatus;
+    limit?: number;
+  }): Promise<FigmaChangeProposalRecord[]>;
+  resolveFigmaChangeProposal(
+    id: string,
+    status: 'approved' | 'dismissed',
+    jobId?: string | null,
+  ): Promise<FigmaChangeProposalRecord | null>;
 }

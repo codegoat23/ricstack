@@ -3,11 +3,13 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  CredentialVault,
   loadRepoConfig,
   saveRepoConfig,
   type ApproverOutput,
   type ArchitectureOutput,
   type BuilderOutput,
+  type ConnectionSummary,
   type DesignBriefOutput,
   type GateResult,
   type HumanApprovalAction,
@@ -22,6 +24,16 @@ import { GitManager } from '@ricstack/execution';
 import type { ApprovalTokenService } from '@ricstack/notifications';
 import type { OrchestratorEventBus, RicStackOrchestrator } from '@ricstack/orchestrator';
 import type { ArtifactStore, PersistenceStore } from '@ricstack/persistence';
+import { FigmaWatcherService } from './figma-watcher.js';
+import {
+  GitHubDeviceFlowManager,
+  verifyAnthropicKey,
+  verifyFigmaToken,
+  verifyGeminiKey,
+  verifyGitHubToken,
+  verifyOpenAiKey,
+} from './github-auth.js';
+import { McpOAuthError, McpOAuthManager } from './mcp-oauth.js';
 import { parseFigmaDesignUrl, probeHttpMcpServer } from './mcp-probe.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -41,13 +53,17 @@ export interface DashboardServerOptions {
   artifacts: ArtifactStore;
   projectName: string;
   repoRoot?: string;
+  vault?: CredentialVault;
   eventBus?: OrchestratorEventBus;
   orchestrator?: RicStackOrchestrator;
+  rebuildOrchestrator?: () => Promise<RicStackOrchestrator | undefined>;
   tokenService?: ApprovalTokenService;
   autoDriveOnAction?: boolean;
   host?: string;
   port?: number;
   webDir?: string;
+  fetchImpl?: typeof fetch;
+  figmaRestApiBaseUrl?: string;
 }
 
 export interface RunningDashboard {
@@ -156,13 +172,74 @@ function isValidDecision(value: unknown): value is HumanApprovalAction {
   return value === 'approve' || value === 'changes' || value === 'reject';
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderOAuthCallbackHtml(payload: {
+  ok: boolean;
+  connectionId?: string;
+  title: string;
+  message: string;
+}): string {
+  const safeJson = JSON.stringify({
+    type: 'ricstack-auth-complete',
+    ok: payload.ok,
+    connectionId: payload.connectionId ?? null,
+    error: payload.ok ? null : payload.message,
+  }).replace(/</g, '\\u003c');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(payload.title)} · RicStack</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #09090b; color: #fafafa; display: grid; place-items: center; min-height: 100vh; margin: 0; padding: 24px; }
+    .card { max-width: 420px; width: 100%; border: 1px solid #27272a; background: #111114; border-radius: 14px; padding: 24px; }
+    h1 { font-size: 16px; margin: 0 0 8px; }
+    p { font-size: 13px; color: #a1a1aa; line-height: 1.5; margin: 0 0 16px; }
+    .badge { display: inline-block; font-size: 11px; padding: 3px 8px; border-radius: 999px; margin-bottom: 12px; background: ${payload.ok ? '#14532d' : '#7f1d1d'}; color: ${payload.ok ? '#bbf7d0' : '#fecaca'}; }
+    button { background: #fafafa; color: #09090b; border: 0; border-radius: 8px; padding: 8px 14px; font-size: 12px; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${payload.ok ? 'Connected' : 'Authorization Failed'}</div>
+    <h1>${escapeHtml(payload.title)}</h1>
+    <p>${escapeHtml(payload.message)}</p>
+    <button onclick="window.close()">Close window</button>
+  </div>
+  <script>
+    try {
+      if (window.opener && !window.opener.closed) {
+        window.opener.postMessage(${safeJson}, '*');
+      }
+    } catch {}
+    ${payload.ok ? 'setTimeout(() => { try { window.close(); } catch {} }, 1200);' : ''}
+  </script>
+</body>
+</html>`;
+}
+
 export async function startDashboardServer(options: DashboardServerOptions): Promise<RunningDashboard> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 4173;
   const webDir = options.webDir ?? DEFAULT_WEB_DIR;
   const autoDrive = options.autoDriveOnAction ?? true;
-  const eventBus = options.eventBus ?? options.orchestrator?.eventBus;
-  const tokenService = options.tokenService ?? options.orchestrator?.notifier?.tokenService;
+  const vault = options.vault ?? new CredentialVault();
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const oauthManager = new McpOAuthManager({ fetchImpl });
+  const githubDeviceFlow = new GitHubDeviceFlowManager({ fetchImpl });
+
+  let activeOrchestrator: RicStackOrchestrator | undefined = options.orchestrator;
+  let actualPort = port;
   const sseClients = new Set<ServerResponse>();
 
   const broadcastSse = (eventName: string, payload: unknown) => {
@@ -172,13 +249,23 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
     }
   };
 
-  const unsubEvent = eventBus?.onEvent((ev) => {
-    broadcastSse('job_event', ev);
-  });
+  let unsubEvent: (() => void) | undefined;
+  let unsubJob: (() => void) | undefined;
 
-  const unsubJob = eventBus?.onJobUpdated((job) => {
-    broadcastSse('job_updated', job);
-  });
+  const bindEventBus = (bus?: OrchestratorEventBus) => {
+    unsubEvent?.();
+    unsubJob?.();
+    unsubEvent = bus?.onEvent((ev) => {
+      broadcastSse('job_event', ev);
+    });
+    unsubJob = bus?.onJobUpdated((job) => {
+      broadcastSse('job_updated', job);
+    });
+  };
+
+  bindEventBus(options.eventBus ?? activeOrchestrator?.eventBus);
+
+  const getTokenService = () => options.tokenService ?? activeOrchestrator?.notifier?.tokenService;
 
   const readCurrentConfig = (): RicStackConfig | null => {
     if (options.repoRoot) {
@@ -188,13 +275,52 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
         // fallback below
       }
     }
-    return options.orchestrator?.config ?? null;
+    return activeOrchestrator?.config ?? null;
+  };
+
+  const buildConnectionsMap = (config: RicStackConfig | null): Record<string, ConnectionSummary> => {
+    const targets: Array<{ id: string; fallbackEnvVar?: string }> = [
+      { id: 'github', fallbackEnvVar: 'GITHUB_TOKEN' },
+      { id: 'figma-mcp', fallbackEnvVar: 'FIGMA_ACCESS_TOKEN' },
+      { id: 'openai', fallbackEnvVar: 'OPENAI_API_KEY' },
+      { id: 'anthropic', fallbackEnvVar: 'ANTHROPIC_API_KEY' },
+      { id: 'gemini', fallbackEnvVar: 'GEMINI_API_KEY' },
+      { id: 'mailmoose', fallbackEnvVar: 'MAILMOOSE_API_KEY' },
+    ];
+    if (config) {
+      for (const srv of config.mcp.servers) {
+        targets.push({ id: `mcp:${srv.id}`, fallbackEnvVar: srv.authEnvVar });
+      }
+    }
+    const summaries = vault.listSummaries(targets);
+
+    // If a GitHub MCP server is configured without its own dedicated token, inherit connected GitHub auth
+    if (config && summaries.github?.connected) {
+      for (const srv of config.mcp.servers) {
+        const key = `mcp:${srv.id}`;
+        const isGitHubMcp =
+          srv.preset === 'github' || Boolean(srv.url?.includes('api.githubcopilot.com/mcp'));
+        if (isGitHubMcp && summaries[key] && !summaries[key]!.connected) {
+          summaries[key] = {
+            ...summaries.github,
+            id: key,
+            accountLabel: summaries.github.accountLabel
+              ? `${summaries.github.accountLabel} (via GitHub)`
+              : 'Inherited from GitHub',
+          };
+        }
+      }
+    }
+
+    return summaries;
   };
 
   const buildConfigPayload = (config: RicStackConfig) => {
     const envVars = new Set<string>([
       'GITHUB_TOKEN',
       'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'GEMINI_API_KEY',
       'FIGMA_ACCESS_TOKEN',
       'MAILMOOSE_API_KEY',
     ]);
@@ -209,16 +335,51 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
       writable: Boolean(options.repoRoot),
       config,
       envStatus,
+      connections: buildConnectionsMap(config),
       figmaParsed: config.figma.designUrl ? parseFigmaDesignUrl(config.figma.designUrl) : null,
     };
   };
 
+  const hotAttachOrchestrator = async (): Promise<void> => {
+    if (options.rebuildOrchestrator) {
+      try {
+        const rebuilt = await options.rebuildOrchestrator();
+        activeOrchestrator = rebuilt;
+        bindEventBus(options.eventBus ?? activeOrchestrator?.eventBus);
+      } catch {
+        activeOrchestrator = undefined;
+        bindEventBus(options.eventBus);
+      }
+    }
+    const cfg = readCurrentConfig();
+    const connections = buildConnectionsMap(cfg);
+    broadcastSse('auth_updated', {
+      connections,
+      interactiveEnabled: Boolean(activeOrchestrator),
+    });
+    if (cfg) {
+      broadcastSse('config_updated', buildConfigPayload(cfg));
+    }
+  };
+
   const triggerDrive = (jobId: string) => {
-    if (!autoDrive || !options.orchestrator) return;
-    void options.orchestrator.driveJob(jobId).catch(() => {
+    if (!autoDrive || !activeOrchestrator) return;
+    void activeOrchestrator.driveJob(jobId).catch(() => {
       // Errors are recorded in PersistenceStore & emitted on eventBus
     });
   };
+
+  const figmaWatcher = new FigmaWatcherService({
+    store: options.store,
+    getConfig: readCurrentConfig,
+    getFigmaToken: () => oauthManager.ensureFreshToken('figma-mcp', vault, 'FIGMA_ACCESS_TOKEN'),
+    getOrchestrator: () => activeOrchestrator,
+    onDriveJob: triggerDrive,
+    onBroadcast: broadcastSse,
+    fetchImpl,
+    restApiBaseUrl: options.figmaRestApiBaseUrl,
+  });
+  figmaWatcher.start();
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', `http://${host}:${port}`);
@@ -251,7 +412,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
         totalJobs: jobs.length,
         byStage,
         totalCostUsd: Number(totalCostUsd.toFixed(6)),
-        interactiveEnabled: Boolean(options.orchestrator),
+        interactiveEnabled: Boolean(activeOrchestrator),
       });
       return;
     }
@@ -311,6 +472,20 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
               next.figma.designUrl = trimmed;
             } else {
               delete next.figma.designUrl;
+            }
+          }
+          if (patch.figma.watch && typeof patch.figma.watch === 'object') {
+            if (typeof patch.figma.watch.enabled === 'boolean') {
+              next.figma.watch.enabled = patch.figma.watch.enabled;
+            }
+            if (typeof patch.figma.watch.intervalMinutes === 'number') {
+              next.figma.watch.intervalMinutes = Math.max(
+                1,
+                Math.min(1440, Math.round(patch.figma.watch.intervalMinutes)),
+              );
+            }
+            if (typeof patch.figma.watch.notifyEmail === 'boolean') {
+              next.figma.watch.notifyEmail = patch.figma.watch.notifyEmail;
             }
           }
         }
@@ -396,12 +571,298 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
         }
 
         const saved = saveRepoConfig(options.repoRoot, next);
-        if (options.orchestrator) {
-          Object.assign(options.orchestrator.config, saved);
+        if (activeOrchestrator) {
+          Object.assign(activeOrchestrator.config, saved);
         }
+        if (!activeOrchestrator && options.rebuildOrchestrator) {
+          await hotAttachOrchestrator();
+        }
+        figmaWatcher.reconfigure();
         const payload = buildConfigPayload(saved);
         broadcastSse('config_updated', payload);
         sendJson(res, 200, payload);
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/figma/watch') {
+      const status = await figmaWatcher.getStatus();
+      sendJson(res, 200, status);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/figma/watch/check') {
+      try {
+        const result = await figmaWatcher.checkNow();
+        const watch = await figmaWatcher.getStatus();
+        sendJson(res, 200, { ...result, watch });
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    const figmaProposalMatch = /^\/api\/figma\/watch\/proposals\/([^/]+)\/(approve|dismiss)$/.exec(
+      pathname,
+    );
+    if (req.method === 'POST' && figmaProposalMatch) {
+      const proposalId = decodeURIComponent(figmaProposalMatch[1]!);
+      const action = figmaProposalMatch[2] as 'approve' | 'dismiss';
+      try {
+        if (action === 'approve') {
+          const result = await figmaWatcher.approveProposal(proposalId);
+          const watch = await figmaWatcher.getStatus();
+          sendJson(res, 200, { ...result, watch });
+        } else {
+          const result = await figmaWatcher.dismissProposal(proposalId);
+          const watch = await figmaWatcher.getStatus();
+          sendJson(res, 200, { ...result, watch });
+        }
+      } catch (err) {
+        const msg = (err as Error).message;
+        sendJson(res, msg.includes('Connect GitHub') ? 503 : 400, { error: msg });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/auth/connections') {
+      const cfg = readCurrentConfig();
+      sendJson(res, 200, {
+        connections: buildConnectionsMap(cfg),
+        interactiveEnabled: Boolean(activeOrchestrator),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/connect') {
+      try {
+        const body = await readJsonBody(req);
+        const connectionId = typeof body.connectionId === 'string' ? body.connectionId.trim() : '';
+        const token = typeof body.token === 'string' ? body.token.trim() : '';
+        const verify = body.verify !== false;
+        const customLabel =
+          typeof body.accountLabel === 'string' && body.accountLabel.trim()
+            ? body.accountLabel.trim()
+            : undefined;
+        const resourceUrl =
+          typeof body.resourceUrl === 'string' && body.resourceUrl.trim()
+            ? body.resourceUrl.trim()
+            : undefined;
+
+        if (!connectionId || !/^(github|figma-mcp|openai|anthropic|gemini|mailmoose|mcp:[a-zA-Z0-9._-]+)$/.test(connectionId)) {
+          sendJson(res, 400, { error: 'Invalid connectionId.' });
+          return;
+        }
+        if (!token) {
+          sendJson(res, 400, { error: 'Token or API key is required.' });
+          return;
+        }
+
+        const cfg = readCurrentConfig();
+        let accountLabel = customLabel;
+        let avatarUrl: string | undefined;
+        let scopes: string[] | undefined;
+
+        if (verify) {
+          if (connectionId === 'github') {
+            const gh = await verifyGitHubToken(
+              token,
+              cfg?.github.apiBaseUrl ?? 'https://api.github.com',
+              fetchImpl,
+            );
+            accountLabel = `@${gh.login}`;
+            avatarUrl = gh.avatarUrl;
+            scopes = gh.scopes;
+          } else if (connectionId === 'figma-mcp') {
+            const fg = await verifyFigmaToken(token, fetchImpl);
+            accountLabel = fg.handle;
+            avatarUrl = fg.imgUrl;
+          } else if (connectionId === 'openai') {
+            const ai = await verifyOpenAiKey(
+              token,
+              process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1',
+              fetchImpl,
+            );
+            accountLabel =
+              ai.modelCount > 0 ? `OpenAI (${ai.modelCount} models)` : 'OpenAI Connected';
+          } else if (connectionId === 'anthropic') {
+            const claude = await verifyAnthropicKey(
+              token,
+              process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com',
+              fetchImpl,
+            );
+            accountLabel =
+              claude.modelCount > 0 ? `Anthropic (${claude.modelCount} models)` : 'Anthropic Connected';
+          } else if (connectionId === 'gemini') {
+            const gem = await verifyGeminiKey(
+              token,
+              process.env.GEMINI_BASE_URL ?? 'https://generativelanguage.googleapis.com/v1beta',
+              fetchImpl,
+            );
+            accountLabel =
+              gem.modelCount > 0 ? `Gemini (${gem.modelCount} models)` : 'Gemini Connected';
+          } else if (connectionId === 'mailmoose') {
+            accountLabel = accountLabel ?? 'MailMoose API';
+          } else {
+            accountLabel = accountLabel ?? 'Bearer Token';
+          }
+        }
+
+        vault.set(connectionId, {
+          method: 'token',
+          accessToken: token,
+          tokenType: 'Bearer',
+          ...(accountLabel ? { accountLabel } : {}),
+          ...(avatarUrl ? { avatarUrl } : {}),
+          ...(scopes && scopes.length > 0 ? { scopes } : {}),
+          ...(resourceUrl ? { resourceUrl } : {}),
+        });
+
+        await hotAttachOrchestrator();
+        const connections = buildConnectionsMap(readCurrentConfig());
+        sendJson(res, 200, {
+          ok: true,
+          connection: connections[connectionId] ?? vault.getSummary(connectionId),
+          connections,
+          interactiveEnabled: Boolean(activeOrchestrator),
+        });
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/disconnect') {
+      try {
+        const body = await readJsonBody(req);
+        const connectionId = typeof body.connectionId === 'string' ? body.connectionId.trim() : '';
+        if (!connectionId) {
+          sendJson(res, 400, { error: 'connectionId is required.' });
+          return;
+        }
+        vault.delete(connectionId);
+        await hotAttachOrchestrator();
+        const connections = buildConnectionsMap(readCurrentConfig());
+        sendJson(res, 200, {
+          ok: true,
+          connections,
+          interactiveEnabled: Boolean(activeOrchestrator),
+        });
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/mcp/start') {
+      try {
+        const body = await readJsonBody(req);
+        const connectionId = typeof body.connectionId === 'string' ? body.connectionId.trim() : '';
+        const mcpUrl = typeof body.mcpUrl === 'string' ? body.mcpUrl.trim() : '';
+        if (!connectionId || !mcpUrl) {
+          sendJson(res, 400, { error: 'connectionId and mcpUrl are required.' });
+          return;
+        }
+        const originHost = req.headers.host || `${host}:${actualPort}`;
+        const redirectUri = `http://${originHost}/api/auth/mcp/callback`;
+        const result = await oauthManager.startFlow({
+          connectionId,
+          mcpUrl,
+          redirectUri,
+          clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
+          clientSecret: typeof body.clientSecret === 'string' ? body.clientSecret : undefined,
+          scopes: Array.isArray(body.scopes) ? body.scopes.map(String) : undefined,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        const code = err instanceof McpOAuthError ? err.code : 'OAUTH_ERROR';
+        sendJson(res, 400, { error: (err as Error).message, code });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/auth/mcp/callback') {
+      try {
+        const completed = await oauthManager.completeCallback(
+          {
+            code: url.searchParams.get('code'),
+            state: url.searchParams.get('state'),
+            error: url.searchParams.get('error'),
+            errorDescription: url.searchParams.get('error_description'),
+          },
+          vault,
+        );
+        await hotAttachOrchestrator();
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          renderOAuthCallbackHtml({
+            ok: true,
+            connectionId: completed.connectionId,
+            title: 'MCP Server Connected',
+            message: `Encrypted OAuth credentials saved for ${completed.connectionId}. You can return to RicStack.`,
+          }),
+        );
+      } catch (err) {
+        res.writeHead(400, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          renderOAuthCallbackHtml({
+            ok: false,
+            title: 'MCP Authorization Failed',
+            message: (err as Error).message,
+          }),
+        );
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/github/device/start') {
+      try {
+        const body = await readJsonBody(req);
+        const clientId =
+          (typeof body.clientId === 'string' && body.clientId.trim()) ||
+          process.env.RICSTACK_GITHUB_CLIENT_ID?.trim() ||
+          '';
+        const scope = typeof body.scope === 'string' && body.scope.trim() ? body.scope.trim() : 'repo read:user';
+        const started = await githubDeviceFlow.start(clientId, scope);
+        sendJson(res, 200, started);
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/github/device/poll') {
+      try {
+        const body = await readJsonBody(req);
+        const flowId = typeof body.flowId === 'string' ? body.flowId.trim() : '';
+        if (!flowId) {
+          sendJson(res, 400, { error: 'flowId is required.' });
+          return;
+        }
+        const cfg = readCurrentConfig();
+        const result = await githubDeviceFlow.poll(
+          flowId,
+          vault,
+          cfg?.github.apiBaseUrl ?? 'https://api.github.com',
+        );
+        if (result.status === 'connected') {
+          await hotAttachOrchestrator();
+          sendJson(res, 200, {
+            ...result,
+            connections: buildConnectionsMap(readCurrentConfig()),
+            interactiveEnabled: Boolean(activeOrchestrator),
+          });
+          return;
+        }
+        sendJson(res, 200, result);
       } catch (err) {
         sendJson(res, 400, { error: (err as Error).message });
       }
@@ -423,6 +884,10 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
           return;
         }
         const mcpUrl = typeof body.url === 'string' ? body.url.trim() : '';
+        const connectionId =
+          typeof body.connectionId === 'string' && body.connectionId.trim()
+            ? body.connectionId.trim()
+            : undefined;
         const authEnvVar =
           typeof body.authEnvVar === 'string' && /^[A-Z0-9_]+$/.test(body.authEnvVar.trim())
             ? body.authEnvVar.trim()
@@ -432,7 +897,25 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
             ? (body.headers as Record<string, string>)
             : undefined;
 
-        const result = await probeHttpMcpServer({ url: mcpUrl, authEnvVar, headers });
+        let accessToken = connectionId
+          ? await oauthManager.ensureFreshToken(connectionId, vault, authEnvVar)
+          : undefined;
+
+        // Inherit GitHub token for GitHub Remote MCP when no dedicated token is stored
+        if (!accessToken && mcpUrl.includes('api.githubcopilot.com/mcp')) {
+          accessToken = vault.resolveSecret('github', 'GITHUB_TOKEN');
+        }
+        if (!accessToken && mcpUrl.includes('mcp.figma.com')) {
+          accessToken = await oauthManager.ensureFreshToken('figma-mcp', vault, 'FIGMA_ACCESS_TOKEN');
+        }
+
+        const result = await probeHttpMcpServer({
+          url: mcpUrl,
+          accessToken,
+          authEnvVar,
+          headers,
+          fetchImpl,
+        });
         sendJson(res, 200, result);
       } catch (err) {
         sendJson(res, 400, { error: (err as Error).message });
@@ -441,8 +924,8 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
     }
 
     if (req.method === 'POST' && pathname === '/api/submissions') {
-      if (!options.orchestrator) {
-        sendJson(res, 503, { error: 'Orchestrator is not attached for live submissions.' });
+      if (!activeOrchestrator) {
+        sendJson(res, 503, { error: 'Connect GitHub to enable live submissions & orchestration.' });
         return;
       }
       try {
@@ -458,7 +941,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
           ...(body.targetRepoOwner ? { targetRepoOwner: String(body.targetRepoOwner) } : {}),
           ...(body.targetRepoName ? { targetRepoName: String(body.targetRepoName) } : {}),
         };
-        const job = await options.orchestrator.submitIdea(input);
+        const job = await activeOrchestrator.submitIdea(input);
         triggerDrive(job.id);
         sendJson(res, 201, { job });
       } catch (err) {
@@ -471,6 +954,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
     if (approvalMatch) {
       const rawToken = decodeURIComponent(approvalMatch[1]!);
       if (req.method === 'GET') {
+        const tokenService = getTokenService();
         if (!tokenService) {
           sendJson(res, 503, { error: 'Approval token service is not configured.' });
           return;
@@ -501,7 +985,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
       }
 
       if (req.method === 'POST') {
-        if (!options.orchestrator) {
+        if (!activeOrchestrator) {
           sendJson(res, 503, { error: 'Orchestrator is not attached.' });
           return;
         }
@@ -512,7 +996,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
             return;
           }
           const comment = typeof body.comment === 'string' ? body.comment : undefined;
-          const updated = await options.orchestrator.resolveApprovalByToken(
+          const updated = await activeOrchestrator.resolveApprovalByToken(
             rawToken,
             body.decision,
             comment,
@@ -530,8 +1014,8 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
 
     const jobActionMatch = /^\/api\/jobs\/([^/]+)\/(approve|feedback|reject)$/.exec(pathname);
     if (req.method === 'POST' && jobActionMatch) {
-      if (!options.orchestrator) {
-        sendJson(res, 503, { error: 'Orchestrator is not attached.' });
+      if (!activeOrchestrator) {
+        sendJson(res, 503, { error: 'Connect GitHub to enable orchestrator actions.' });
         return;
       }
       const jobId = decodeURIComponent(jobActionMatch[1]!);
@@ -541,7 +1025,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
         const actor = typeof body.actor === 'string' && body.actor.trim() ? body.actor.trim() : 'dashboard-user';
         let updated;
         if (action === 'approve') {
-          updated = await options.orchestrator.resolveApprovalForJob(
+          updated = await activeOrchestrator.resolveApprovalForJob(
             jobId,
             'approve',
             actor,
@@ -549,20 +1033,43 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
           );
           triggerDrive(updated.id);
         } else if (action === 'feedback') {
-          updated = await options.orchestrator.submitHumanFeedback(
+          updated = await activeOrchestrator.submitHumanFeedback(
             jobId,
             actor,
             String(body.message ?? body.comment ?? ''),
           );
           triggerDrive(updated.id);
         } else {
-          updated = await options.orchestrator.rejectJob(
+          updated = await activeOrchestrator.rejectJob(
             jobId,
             actor,
             String(body.reason ?? body.comment ?? 'Rejected via dashboard'),
           );
         }
         sendJson(res, 200, { job: updated });
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    const rawArtifactMatch = /^\/api\/jobs\/([^/]+)\/artifacts-raw\/(.+)$/.exec(pathname);
+    if (req.method === 'GET' && rawArtifactMatch) {
+      const jobId = decodeURIComponent(rawArtifactMatch[1]!);
+      const artifactPath = decodeURIComponent(rawArtifactMatch[2]!);
+      try {
+        const buf = options.artifacts.readBinary(jobId, artifactPath);
+        if (buf === null) {
+          sendJson(res, 404, { error: 'Artifact not found' });
+          return;
+        }
+        const ext = path.extname(artifactPath).toLowerCase();
+        const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Cache-Control': 'no-store',
+        });
+        res.end(buf);
       } catch (err) {
         sendJson(res, 400, { error: (err as Error).message });
       }
@@ -598,15 +1105,15 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
         sendJson(res, 200, {
           available: false,
           branch: job.branch,
-          baseBranch: options.orchestrator?.config.git.baseBranch ?? 'main',
+          baseBranch: activeOrchestrator?.config.git.baseBranch ?? 'main',
           files: [],
           diffText: '',
         });
         return;
       }
       try {
-        const remote = options.orchestrator?.config.git.remote ?? 'origin';
-        const baseBranch = options.orchestrator?.config.git.baseBranch ?? 'main';
+        const remote = activeOrchestrator?.config.git.remote ?? 'origin';
+        const baseBranch = activeOrchestrator?.config.git.baseBranch ?? 'main';
         const baseRef = `${remote}/${baseBranch}`;
         const git = new GitManager(job.worktreePath);
         const [files, diffText] = await Promise.all([
@@ -624,7 +1131,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
         sendJson(res, 200, {
           available: false,
           branch: job.branch,
-          baseBranch: options.orchestrator?.config.git.baseBranch ?? 'main',
+          baseBranch: activeOrchestrator?.config.git.baseBranch ?? 'main',
           files: [],
           diffText: '',
           note: (err as Error).message,
@@ -686,13 +1193,14 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
   });
 
   const addr = server.address();
-  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  actualPort = typeof addr === 'object' && addr ? addr.port : port;
   const url = `http://${host}:${actualPort}`;
 
   return {
     url,
     port: actualPort,
     close: async () => {
+      figmaWatcher.stop();
       unsubEvent?.();
       unsubJob?.();
       for (const client of sseClients) {

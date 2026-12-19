@@ -5,11 +5,17 @@ export interface FigmaNodeRef {
   fileName: string | null;
 }
 
+export interface FigmaScreenshotData {
+  mimeType: string;
+  base64: string;
+}
+
 export interface FigmaDesignSnapshot {
   ref: FigmaNodeRef;
   designContext: string;
   metadata: string | null;
   variableDefs: string | null;
+  screenshot?: FigmaScreenshotData | null;
 }
 
 export interface FigmaMcpGateway {

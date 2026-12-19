@@ -50,12 +50,12 @@ import {
   type SubmissionInput,
   type TokenUsage,
 } from '@ricstack/core';
-import { GateRunner, GitManager, PortAllocator } from '@ricstack/execution';
+import { captureVisualPreview, GateRunner, GitManager, PortAllocator } from '@ricstack/execution';
 import type { FigmaMcpGateway } from '@ricstack/figma';
 import type { GitHubGateway } from '@ricstack/github';
 import type { FactoryNotifier } from '@ricstack/notifications';
 import { ArtifactStore, type PersistenceStore } from '@ricstack/persistence';
-import { calculateUsageCostUsd } from '@ricstack/providers';
+import { calculateUsageCostUsd, type ProviderImageAttachment } from '@ricstack/providers';
 import type { RuntimeRegistry } from '@ricstack/runtimes';
 import { OrchestratorEventBus } from './event-bus.js';
 import {
@@ -85,6 +85,8 @@ export interface OrchestratorOptions {
   artifacts: ArtifactStore;
   runtimes: RuntimeRegistry;
   github: GitHubGateway;
+  /** Optional factory to create a scoped GitHubGateway targeting a newly created `owner/repo` in greenfield `repoMode: 'create'` jobs. */
+  createGitHubGatewayForRepo?: (owner: string, repo: string) => GitHubGateway;
   git: GitManager;
   gate: GateRunner;
   figma?: FigmaMcpGateway | null;
@@ -116,6 +118,9 @@ export class RicStackOrchestrator {
   private readonly workerId: string;
   private readonly leaseTtlMs: number;
   private readonly worktreesRoot: string;
+  private readonly greenfieldReposRoot: string;
+  private readonly createGitHubGatewayForRepo?: (owner: string, repo: string) => GitHubGateway;
+  private readonly scopedGitHubCache = new Map<string, GitHubGateway>();
 
   constructor(options: OrchestratorOptions) {
     this.repoRoot = path.resolve(options.repoRoot);
@@ -124,6 +129,7 @@ export class RicStackOrchestrator {
     this.artifacts = options.artifacts;
     this.runtimes = options.runtimes;
     this.github = options.github;
+    this.createGitHubGatewayForRepo = options.createGitHubGatewayForRepo;
     this.git = options.git;
     this.gate = options.gate;
     this.figma = options.figma ?? null;
@@ -134,6 +140,37 @@ export class RicStackOrchestrator {
     this.workerId = options.workerId ?? `worker-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     this.leaseTtlMs = options.leaseTtlMs ?? 10 * 60 * 1000;
     this.worktreesRoot = path.resolve(this.repoRoot, '.ricstack/worktrees');
+    this.greenfieldReposRoot = path.resolve(this.repoRoot, '.ricstack/repos');
+  }
+
+  private getGreenfieldRepoDir(job: JobRecord): string {
+    return path.join(this.greenfieldReposRoot, job.id);
+  }
+
+  private getGitForJob(job: JobRecord): GitManager {
+    if (job.repoMode === 'create') {
+      const repoDir = this.getGreenfieldRepoDir(job);
+      if (fs.existsSync(path.join(repoDir, '.git'))) {
+        return new GitManager(repoDir, { offlineLocalRefs: this.git.isOfflineLocalRefs() });
+      }
+    }
+    return this.git;
+  }
+
+  private getGitHubForJob(job: JobRecord): GitHubGateway {
+    if (job.repoMode === 'create' && job.targetRepo && this.createGitHubGatewayForRepo) {
+      const parts = job.targetRepo.split('/');
+      if (parts.length === 2 && parts[0] && parts[1]) {
+        const key = `${parts[0]}/${parts[1]}`;
+        let cached = this.scopedGitHubCache.get(key);
+        if (!cached) {
+          cached = this.createGitHubGatewayForRepo(parts[0], parts[1]);
+          this.scopedGitHubCache.set(key, cached);
+        }
+        return cached;
+      }
+    }
+    return this.github;
   }
 
   private readProjectInstructions(baseDir = this.repoRoot): string | null {
@@ -197,12 +234,14 @@ export class RicStackOrchestrator {
     const jobs = await this.store.listJobs();
     for (const job of jobs) {
       if (isTerminalStage(job.stage) || !job.prNumber) continue;
-      const pr = await this.github.getPullRequest(job.prNumber);
+      const jobGitHub = this.getGitHubForJob(job);
+      const jobGit = this.getGitForJob(job);
+      const pr = await jobGitHub.getPullRequest(job.prNumber);
       if (pr.state === 'merged') {
         if (job.stage === 'needs_human' && job.issueNumber !== null) {
-          await this.github.removeLabel(job.issueNumber, this.config.github.labels.needsHuman);
+          await jobGitHub.removeLabel(job.issueNumber, this.config.github.labels.needsHuman);
         }
-        await this.git.removeWorktree(job.worktreePath, job.branch);
+        await jobGit.removeWorktree(job.worktreePath, job.branch);
         const updated = await this.store.transitionJob(
           job.id,
           'merged',
@@ -681,7 +720,25 @@ export class RicStackOrchestrator {
     }
 
     const snapshot = await this.figma.inspectDesign(job.figmaUrl);
-    this.artifacts.writeJson(job.id, 'figma-snapshot.json', snapshot);
+    const { screenshot, ...snapshotWithoutRawImage } = snapshot;
+    this.artifacts.writeJson(job.id, 'figma-snapshot.json', {
+      ...snapshotWithoutRawImage,
+      hasScreenshot: Boolean(screenshot),
+    });
+
+    const inspectorImages: ProviderImageAttachment[] = [];
+    if (screenshot?.base64) {
+      this.artifacts.writeBinary(
+        job.id,
+        'figma-screenshot.png',
+        Buffer.from(screenshot.base64, 'base64'),
+      );
+      inspectorImages.push({
+        mimeType: screenshot.mimeType || 'image/png',
+        base64: screenshot.base64,
+        label: 'Figma Design Screenshot',
+      });
+    }
 
     const issueMd = this.artifacts.readText(job.id, 'issue.md') ?? '';
     const instructions = this.readProjectInstructions(this.repoRoot);
@@ -706,6 +763,7 @@ export class RicStackOrchestrator {
       workspaceDir: this.repoRoot,
       systemPrompt,
       userPrompt,
+      ...(inspectorImages.length > 0 ? { images: inspectorImages } : {}),
       outputSchema: DESIGN_BRIEF_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
       validateOutput: validateDesignBriefOutput,
       maxSteps: target.maxSteps ?? 12,
@@ -751,6 +809,7 @@ export class RicStackOrchestrator {
     this.artifacts.writeJson(job.id, 'routing.json', routing);
 
     let targetRepo = job.targetRepo;
+    let jobGit = this.git;
     if (job.repoMode === 'create') {
       const requestedName = (job.targetRepo?.split('/').pop() ?? job.id).replace(/[^a-zA-Z0-9._-]/g, '-');
       const requestedOrg = job.targetRepo?.includes('/') ? job.targetRepo.split('/')[0] : undefined;
@@ -761,12 +820,24 @@ export class RicStackOrchestrator {
         ...(requestedOrg ? { org: requestedOrg } : {}),
       });
       targetRepo = created.fullName;
-      await this.emit(job, 'repo_created', `Created GitHub repository ${created.fullName}`);
+      jobGit = await GitManager.bootstrapGreenfieldRepo({
+        repoDir: this.getGreenfieldRepoDir(job),
+        projectName: job.issueTitle,
+        cloneUrl: created.cloneUrl,
+        remote: this.config.git.remote,
+        baseBranch: this.config.git.baseBranch,
+        offlineLocalRefs: this.git.isOfflineLocalRefs(),
+      });
+      await this.emit(
+        job,
+        'repo_created',
+        `Created & bootstrapped greenfield GitHub repository ${created.fullName}`,
+      );
     }
 
     const baseRef = `${this.config.git.remote}/${this.config.git.baseBranch}`;
-    await this.git.fetchBranch(this.config.git.remote, this.config.git.baseBranch);
-    await this.git.createWorktree(job.worktreePath, job.branch, baseRef);
+    await jobGit.fetchBranch(this.config.git.remote, this.config.git.baseBranch);
+    await jobGit.createWorktree(job.worktreePath, job.branch, baseRef);
 
     if (this.config.checks.setup.length > 0) {
       await this.gate.runSetup(job.worktreePath, this.config);
@@ -968,6 +1039,7 @@ export class RicStackOrchestrator {
     const specMd = this.artifacts.readText(job.id, 'spec.md') ?? '';
     const designBriefMd = this.artifacts.readText(job.id, 'design-brief.md');
     const architectureMd = this.artifacts.readText(job.id, 'architecture.md');
+    const architectureJson = this.artifacts.readJson<ArchitectureOutput>(job.id, 'architecture.json');
     const specJson = this.artifacts.readJson<SpecOutput>(job.id, 'spec.json');
     const instructions = this.readProjectInstructions(job.worktreePath);
     const feedbackSections = this.collectBuilderFeedback(job);
@@ -976,59 +1048,181 @@ export class RicStackOrchestrator {
     const target = job.routing?.defaults.builder ?? this.config.routing.defaults.builder;
     const runtime = this.runtimes.get(target.runtime);
     const baseRef = `${this.config.git.remote}/${this.config.git.baseBranch}`;
+    const jobGit = this.getGitForJob(job);
+    const jobGitHub = this.getGitHubForJob(job);
+    const milestones =
+      job.round === 1 && architectureJson?.milestones && architectureJson.milestones.length > 1
+        ? architectureJson.milestones
+        : null;
 
     let extraCorrection: string | null = null;
 
     for (let attempt = 1; attempt <= 2; attempt++) {
-      const allFeedback = extraCorrection ? [...feedbackSections, extraCorrection] : feedbackSections;
-      const { systemPrompt, userPrompt } = buildBuilderPrompts(
-        this.config,
-        instructions,
-        specMd,
-        job.round,
-        allFeedback,
-        job.branch,
-        designBriefMd,
-        architectureMd,
-      );
+      let finalBuildOutput: BuilderOutput;
 
-      const result = await runtime.run<BuilderOutput>({
-        jobId: job.id,
-        round: job.round,
-        role: 'builder',
-        model: target.model,
-        capability: getCapabilityProfile('builder'),
-        workspaceDir: job.worktreePath,
-        systemPrompt,
-        userPrompt,
-        outputSchema: BUILDER_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
-        validateOutput: validateBuilderOutput,
-        maxSteps: target.maxSteps ?? 40,
-        timeoutMs: this.config.workflow.agentTimeoutSec * 1000,
-        allocatedPort: allocatedPorts.builder,
-      });
+      if (milestones && attempt === 1) {
+        const completedIds: string[] = [];
+        const summaries: string[] = [];
+        const changes: string[] = [];
+        const acChecks: BuilderOutput['acceptanceCriteria'] = [];
+        const valCmds: BuilderOutput['validationCommands'] = [];
+        const notes: string[] = [];
 
-      await this.recordAgentUsage(job, 'build', 'builder', result.providerId, result.model, result.usage);
+        for (let mIdx = 0; mIdx < milestones.length; mIdx++) {
+          const ms = milestones[mIdx]!;
+          const safeId = ms.id.replace(/[^a-zA-Z0-9_-]/g, '-');
+          const artifactKey = `round-${job.round}/milestone-${safeId}.json`;
+          const cached = this.artifacts.readJson<BuilderOutput>(job.id, artifactKey);
+          if (cached && cached.status === 'READY') {
+            completedIds.push(ms.id);
+            summaries.push(...cached.summary);
+            changes.push(...cached.changes);
+            acChecks.push(...cached.acceptanceCriteria);
+            valCmds.push(...cached.validationCommands);
+            if (cached.roundNotes) notes.push(`[${ms.id}] ${cached.roundNotes}`);
+            continue;
+          }
+
+          const { systemPrompt, userPrompt } = buildBuilderPrompts(
+            this.config,
+            instructions,
+            specMd,
+            job.round,
+            feedbackSections,
+            job.branch,
+            designBriefMd,
+            architectureMd,
+            { index: mIdx, total: milestones.length, milestone: ms, completedIds: [...completedIds] },
+          );
+
+          const msResult = await runtime.run<BuilderOutput>({
+            jobId: job.id,
+            round: job.round,
+            role: 'builder',
+            model: target.model,
+            capability: getCapabilityProfile('builder'),
+            workspaceDir: job.worktreePath,
+            systemPrompt,
+            userPrompt,
+            outputSchema: BUILDER_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
+            validateOutput: validateBuilderOutput,
+            maxSteps: target.maxSteps ?? 60,
+            timeoutMs: this.config.workflow.agentTimeoutSec * 1000,
+            allocatedPort: allocatedPorts.builder,
+          });
+
+          await this.recordAgentUsage(
+            job,
+            'build',
+            'builder',
+            msResult.providerId,
+            msResult.model,
+            msResult.usage,
+          );
+          this.artifacts.writeJson(job.id, artifactKey, msResult.output);
+
+          if (msResult.output.status === 'BLOCKED') {
+            this.artifacts.writeJson(job.id, 'build.json', msResult.output);
+            this.artifacts.writeText(
+              job.id,
+              'build.md',
+              renderBuildMarkdown(
+                job.round,
+                specJson?.title ?? job.issueTitle,
+                msResult.output,
+                this.redactor,
+              ),
+            );
+            await this.escalateToHuman(
+              job,
+              `Builder reported BLOCKED on milestone ${ms.id}`,
+              msResult.output.blockedReason ?? `Builder could not complete milestone ${ms.id}.`,
+            );
+            return;
+          }
+
+          completedIds.push(ms.id);
+          summaries.push(...msResult.output.summary);
+          changes.push(...msResult.output.changes);
+          acChecks.push(...msResult.output.acceptanceCriteria);
+          valCmds.push(...msResult.output.validationCommands);
+          if (msResult.output.roundNotes) notes.push(`[${ms.id}] ${msResult.output.roundNotes}`);
+
+          await this.emit(
+            job,
+            'milestone_completed',
+            `Completed milestone ${mIdx + 1}/${milestones.length}: ${ms.id} — ${ms.title}`,
+          );
+        }
+
+        finalBuildOutput = {
+          status: 'READY',
+          summary: summaries.slice(0, 8),
+          changes: Array.from(new Set(changes)),
+          acceptanceCriteria: acChecks,
+          validationCommands: valCmds,
+          roundNotes: notes.join('\n'),
+        };
+      } else {
+        const allFeedback = extraCorrection ? [...feedbackSections, extraCorrection] : feedbackSections;
+        const { systemPrompt, userPrompt } = buildBuilderPrompts(
+          this.config,
+          instructions,
+          specMd,
+          job.round,
+          allFeedback,
+          job.branch,
+          designBriefMd,
+          architectureMd,
+        );
+
+        const result = await runtime.run<BuilderOutput>({
+          jobId: job.id,
+          round: job.round,
+          role: 'builder',
+          model: target.model,
+          capability: getCapabilityProfile('builder'),
+          workspaceDir: job.worktreePath,
+          systemPrompt,
+          userPrompt,
+          outputSchema: BUILDER_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
+          validateOutput: validateBuilderOutput,
+          maxSteps: target.maxSteps ?? 60,
+          timeoutMs: this.config.workflow.agentTimeoutSec * 1000,
+          allocatedPort: allocatedPorts.builder,
+        });
+
+        await this.recordAgentUsage(
+          job,
+          'build',
+          'builder',
+          result.providerId,
+          result.model,
+          result.usage,
+        );
+        finalBuildOutput = result.output;
+      }
+
       const buildMd = renderBuildMarkdown(
         job.round,
         specJson?.title ?? job.issueTitle,
-        result.output,
+        finalBuildOutput,
         this.redactor,
       );
-      this.artifacts.writeJson(job.id, 'build.json', result.output);
+      this.artifacts.writeJson(job.id, 'build.json', finalBuildOutput);
       this.artifacts.writeText(job.id, 'build.md', buildMd);
 
-      if (result.output.status === 'BLOCKED') {
+      if (finalBuildOutput.status === 'BLOCKED') {
         await this.escalateToHuman(
           job,
           'Builder reported BLOCKED',
-          result.output.blockedReason ?? 'Builder could not complete the specification.',
+          finalBuildOutput.blockedReason ?? 'Builder could not complete the specification.',
         );
         return;
       }
 
-      const clean = await this.git.isClean(job.worktreePath);
-      const commitsAhead = await this.git.countCommitsAhead(job.worktreePath, baseRef);
+      const clean = await jobGit.isClean(job.worktreePath);
+      const commitsAhead = await jobGit.countCommitsAhead(job.worktreePath, baseRef);
 
       if (!clean || commitsAhead < 1) {
         const reason = !clean
@@ -1043,7 +1237,7 @@ export class RicStackOrchestrator {
       }
 
       // Orchestrator-owned push + Draft PR creation (builder NEVER has GitHub credentials!)
-      await this.git.pushJobBranch(
+      await jobGit.pushJobBranch(
         job.worktreePath,
         this.config.git.remote,
         job.branch,
@@ -1059,11 +1253,11 @@ export class RicStackOrchestrator {
           ...(job.issueNumber !== null ? [`Closes #${job.issueNumber}`, ''] : []),
           ...(job.figmaUrl ? [`Figma Design: ${job.figmaUrl}`, ''] : []),
           '## Summary',
-          ...result.output.summary.map((s) => `- ${s}`),
+          ...finalBuildOutput.summary.map((s) => `- ${s}`),
           '',
           '_Opened autonomously by RicStack._',
         ].join('\n');
-        const pr = await this.github.createDraftPullRequest({
+        const pr = await jobGitHub.createDraftPullRequest({
           title: prTitle,
           body: prBody,
           headBranch: job.branch,
@@ -1073,7 +1267,7 @@ export class RicStackOrchestrator {
         prUrl = pr.url;
       }
 
-      const headSha = await this.git.getHeadSha(job.worktreePath);
+      const headSha = await jobGit.getHeadSha(job.worktreePath);
       await this.store.upsertRound({
         jobId: job.id,
         round: job.round,
@@ -1172,7 +1366,8 @@ export class RicStackOrchestrator {
   private async runReviewStage(job: JobRecord): Promise<void> {
     const reviewersMap = job.routing?.reviewers ?? {};
     const reviewerNames = Object.keys(reviewersMap);
-    const headSha = await this.git.getHeadSha(job.worktreePath);
+    const jobGit = this.getGitForJob(job);
+    const headSha = await jobGit.getHeadSha(job.worktreePath);
 
     if (job.lastGateVerdict !== 'PASS' || job.lastGateCommitSha !== headSha) {
       throw new Error(
@@ -1182,8 +1377,8 @@ export class RicStackOrchestrator {
 
     const baseRef = `${this.config.git.remote}/${this.config.git.baseBranch}`;
     const [commitLog, diffText] = await Promise.all([
-      this.git.getCommitLog(job.worktreePath, baseRef),
-      this.git.getDiffText(job.worktreePath, baseRef),
+      jobGit.getCommitLog(job.worktreePath, baseRef),
+      jobGit.getDiffText(job.worktreePath, baseRef),
     ]);
 
     const specMd = this.artifacts.readText(job.id, 'spec.md') ?? '';
@@ -1196,6 +1391,56 @@ export class RicStackOrchestrator {
       existingReviews.filter((r) => r.commitSha === headSha).map((r) => [r.reviewer, r]),
     );
     const allocatedPorts = this.ports.allocate(job.sequence);
+
+    // Capture visual preview screenshots & load Figma screenshot once when UI/UX reviewers run
+    const visualReviewImages: ProviderImageAttachment[] = [];
+    let visualPreviewNote = '';
+    const hasVisualReviewer = reviewerNames.some((r) => r === 'ui' || r === 'ux');
+    if (hasVisualReviewer) {
+      const figmaPng = this.artifacts.readBinary(job.id, 'figma-screenshot.png');
+      if (figmaPng) {
+        visualReviewImages.push({
+          mimeType: 'image/png',
+          base64: figmaPng.toString('base64'),
+          label: 'Target Figma Design Screenshot',
+        });
+      }
+      if (this.config.checks.preview?.command) {
+        const preview = await captureVisualPreview({
+          worktreeDir: job.worktreePath,
+          preview: this.config.checks.preview,
+          port: allocatedPorts.reviewerUi,
+          redactor: this.redactor,
+        });
+        this.artifacts.writeJson(job.id, `round-${job.round}/preview.json`, {
+          available: preview.available,
+          url: preview.url,
+          consoleErrors: preview.consoleErrors,
+          pageErrors: preview.pageErrors,
+          screenshots: preview.screenshots.map((s) => ({
+            name: s.name,
+            route: s.route,
+            viewport: s.viewport,
+          })),
+          ...(preview.note ? { note: preview.note } : {}),
+        });
+        for (const shot of preview.screenshots) {
+          this.artifacts.writeBinary(
+            job.id,
+            `round-${job.round}/${shot.name}`,
+            Buffer.from(shot.base64, 'base64'),
+          );
+          visualReviewImages.push({
+            mimeType: shot.mimeType,
+            base64: shot.base64,
+            label: `Built App Preview (${shot.name} @ ${shot.viewport.width}x${shot.viewport.height})`,
+          });
+        }
+        if (preview.consoleErrors.length > 0 || preview.pageErrors.length > 0) {
+          visualPreviewNote = `\n\n## Live Browser Preview Errors\nConsole errors: ${preview.consoleErrors.join('; ') || 'none'}\nPage errors: ${preview.pageErrors.join('; ') || 'none'}`;
+        }
+      }
+    }
 
     const currentVerdicts: Record<string, 'PASS' | 'CHANGES' | 'pending'> = { ...job.reviews };
 
@@ -1235,6 +1480,7 @@ export class RicStackOrchestrator {
               ? allocatedPorts.reviewerUi
               : undefined;
 
+        const isVisualLens = lens === 'ui' || lens === 'ux';
         const res = await runtime.run<ReviewOutput>({
           jobId: job.id,
           round: job.round,
@@ -1243,7 +1489,8 @@ export class RicStackOrchestrator {
           capability: getCapabilityProfile(role),
           workspaceDir: job.worktreePath,
           systemPrompt,
-          userPrompt,
+          userPrompt: isVisualLens && visualPreviewNote ? `${userPrompt}${visualPreviewNote}` : userPrompt,
+          ...(isVisualLens && visualReviewImages.length > 0 ? { images: visualReviewImages } : {}),
           outputSchema: REVIEW_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
           validateOutput: validateReviewOutput,
           maxSteps: target.maxSteps ?? 16,
@@ -1329,10 +1576,11 @@ export class RicStackOrchestrator {
 
   private async runApproveStage(job: JobRecord): Promise<void> {
     const baseRef = `${this.config.git.remote}/${this.config.git.baseBranch}`;
+    const jobGit = this.getGitForJob(job);
     const [commitLog, diffText, diffFiles] = await Promise.all([
-      this.git.getCommitLog(job.worktreePath, baseRef),
-      this.git.getDiffText(job.worktreePath, baseRef),
-      this.git.getDiffFiles(job.worktreePath, baseRef),
+      jobGit.getCommitLog(job.worktreePath, baseRef),
+      jobGit.getDiffText(job.worktreePath, baseRef),
+      jobGit.getDiffFiles(job.worktreePath, baseRef),
     ]);
 
     const intakeMd = this.artifacts.readText(job.id, 'intake.md') ?? '';
@@ -1443,9 +1691,11 @@ export class RicStackOrchestrator {
       return;
     }
 
-    const pr = await this.github.getPullRequest(job.prNumber);
+    const jobGit = this.getGitForJob(job);
+    const jobGitHub = this.getGitHubForJob(job);
+    const pr = await jobGitHub.getPullRequest(job.prNumber);
     if (pr.state === 'merged') {
-      await this.git.removeWorktree(job.worktreePath, job.branch);
+      await jobGit.removeWorktree(job.worktreePath, job.branch);
       const done = await this.store.transitionJob(
         job.id,
         'merged',
@@ -1457,7 +1707,7 @@ export class RicStackOrchestrator {
       return;
     }
 
-    const preSyncSha = await this.git.getHeadSha(job.worktreePath);
+    const preSyncSha = await jobGit.getHeadSha(job.worktreePath);
     const requiredReviewers = Object.keys(job.routing?.reviewers ?? {});
     const roundReviews = await this.store.listReviews(job.id, job.round);
     const passingMap = new Map(
@@ -1473,7 +1723,7 @@ export class RicStackOrchestrator {
       return;
     }
 
-    const syncRes = await this.git.syncWithBase(
+    const syncRes = await jobGit.syncWithBase(
       job.worktreePath,
       this.config.git.remote,
       this.config.git.baseBranch,
@@ -1507,16 +1757,16 @@ export class RicStackOrchestrator {
     }
 
     try {
-      await this.git.pushJobBranch(
+      await jobGit.pushJobBranch(
         job.worktreePath,
         this.config.git.remote,
         job.branch,
         this.config.git.baseBranch,
         this.config.git.branchPrefix,
       );
-      const finalSha = await this.git.getHeadSha(job.worktreePath);
-      await this.github.markPullRequestReady(job.prNumber);
-      await this.github.mergePullRequest(job.prNumber, this.config.git.mergeMethod, finalSha);
+      const finalSha = await jobGit.getHeadSha(job.worktreePath);
+      await jobGitHub.markPullRequestReady(job.prNumber);
+      await jobGitHub.mergePullRequest(job.prNumber, this.config.git.mergeMethod, finalSha);
     } catch (err) {
       await this.escalateToHuman(
         job,
@@ -1527,7 +1777,7 @@ export class RicStackOrchestrator {
     }
 
     if (this.config.git.deleteBranchOnMerge) {
-      await this.git.deleteRemoteBranch(
+      await jobGit.deleteRemoteBranch(
         this.config.git.remote,
         job.branch,
         this.config.git.baseBranch,
@@ -1535,7 +1785,7 @@ export class RicStackOrchestrator {
       );
     }
 
-    await this.git.removeWorktree(job.worktreePath, job.branch);
+    await jobGit.removeWorktree(job.worktreePath, job.branch);
     const merged = await this.store.transitionJob(
       job.id,
       'merged',
@@ -1571,16 +1821,17 @@ export class RicStackOrchestrator {
     reasonSummary: string,
     summaryBullets: string[] = [reasonSummary],
   ): Promise<void> {
+    const jobGitHub = this.getGitHubForJob(job);
     const body = `### RicStack: Human Decision Needed\n\n${decisionMd.split('\n\n').slice(1).join('\n\n')}`;
     const key = `escalate-${job.id}-r${job.round}`;
     if (job.prNumber) {
-      await this.github.markPullRequestReady(job.prNumber);
-      await this.github.commentOnPullRequest(job.prNumber, body, key);
+      await jobGitHub.markPullRequestReady(job.prNumber);
+      await jobGitHub.commentOnPullRequest(job.prNumber, body, key);
     } else if (job.issueNumber !== null) {
-      await this.github.commentOnIssue(job.issueNumber, body, key);
+      await jobGitHub.commentOnIssue(job.issueNumber, body, key);
     }
     if (job.issueNumber !== null) {
-      await this.github.addLabels(job.issueNumber, [this.config.github.labels.needsHuman]);
+      await jobGitHub.addLabels(job.issueNumber, [this.config.github.labels.needsHuman]);
     }
 
     const next = await this.store.transitionJob(

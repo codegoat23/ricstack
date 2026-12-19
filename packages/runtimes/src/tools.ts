@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   assertWithinDirectory,
+  matchesGlob,
   normalizePosixPath,
   sanitizeEnv,
   SecretRedactor,
@@ -69,6 +70,18 @@ export function buildToolsForCapability(
           },
         },
       },
+      {
+        name: 'glob_files',
+        description: 'Find workspace files matching a glob pattern (e.g. "src/**/*.tsx" or "**/*.test.ts").',
+        parameters: {
+          type: 'object',
+          required: ['pattern'],
+          properties: {
+            pattern: { type: 'string', description: 'POSIX glob pattern relative to workspace root' },
+            maxFiles: { type: 'integer', description: 'Maximum matching files to return (default: 200)' },
+          },
+        },
+      },
     );
   }
 
@@ -96,6 +109,17 @@ export function buildToolsForCapability(
             path: { type: 'string', description: 'Relative file path inside the worktree' },
             target: { type: 'string', description: 'Exact existing text to replace' },
             replacement: { type: 'string', description: 'Replacement text' },
+          },
+        },
+      },
+      {
+        name: 'delete_file',
+        description: 'Delete a file inside the job worktree (cannot delete .git internals or directories).',
+        parameters: {
+          type: 'object',
+          required: ['path'],
+          properties: {
+            path: { type: 'string', description: 'Relative file path inside the worktree' },
           },
         },
       },
@@ -208,6 +232,17 @@ export async function executeWorkspaceTool(
       return redactor.redact(matches.length > 0 ? matches.join('\n') : 'No matches found.');
     }
 
+    case 'glob_files': {
+      if (!capability.allowRead) throw new Error('Read capability denied');
+      const pattern = String(args.pattern ?? '').trim();
+      if (!pattern) return 'Glob pattern is required';
+      const maxFiles = Math.min(Number(args.maxFiles ?? 200), 500);
+      const allFiles: string[] = [];
+      walkFiles(workspaceDir, workspaceDir, 2000, allFiles);
+      const matched = allFiles.filter((f) => matchesGlob(f, pattern)).slice(0, maxFiles);
+      return matched.length > 0 ? matched.join('\n') : 'No files matched pattern.';
+    }
+
     case 'write_file': {
       if (!capability.allowWrite) {
         throw new Error(`Role "${capability.role}" does not have write permission`);
@@ -244,6 +279,26 @@ export async function executeWorkspaceTool(
       }
       fs.writeFileSync(targetPath, existing.replace(target, replacement), 'utf8');
       return `Edited ${normalized}`;
+    }
+
+    case 'delete_file': {
+      if (!capability.allowWrite) {
+        throw new Error(`Role "${capability.role}" does not have write permission`);
+      }
+      const rel = String(args.path ?? '');
+      const normalized = normalizePosixPath(rel);
+      if (normalized === '.git' || normalized.startsWith('.git/')) {
+        throw new Error('Deleting files inside .git/ is forbidden');
+      }
+      const targetPath = assertWithinDirectory(workspaceDir, rel);
+      if (!fs.existsSync(targetPath)) {
+        return `File not found (already absent): ${normalized}`;
+      }
+      if (!fs.statSync(targetPath).isFile()) {
+        throw new Error(`delete_file only supports files, not directories: ${normalized}`);
+      }
+      fs.unlinkSync(targetPath);
+      return `Deleted ${normalized}`;
     }
 
     case 'run_command': {

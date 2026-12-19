@@ -132,6 +132,11 @@ export interface RicStackConfig {
     transport: 'http';
     mcpUrl: string;
     designUrl?: string;
+    watch: {
+      enabled: boolean;
+      intervalMinutes: number;
+      notifyEmail: boolean;
+    };
   };
   mcp: {
     servers: McpServerConfig[];
@@ -150,6 +155,12 @@ export interface RicStackConfig {
   checks: {
     setup: CheckCommandConfig[];
     gate: CheckCommandConfig[];
+    preview?: {
+      command: string;
+      readyPath?: string;
+      startupTimeoutSec?: number;
+      routes?: string[];
+    };
   };
   protectedPaths: string[];
   surfaces: {
@@ -305,6 +316,14 @@ export interface DesignBriefOutput {
   openQuestions: string[];
 }
 
+export interface ArchitectureMilestone {
+  id: string;
+  title: string;
+  goal: string;
+  deliverables: string[];
+  verification: string;
+}
+
 export interface ArchitectureOutput {
   summary: string[];
   stackDecisions: string[];
@@ -314,6 +333,7 @@ export interface ArchitectureOutput {
   apiEndpoints: string[];
   verificationPlan: string[];
   risks: string[];
+  milestones?: ArchitectureMilestone[];
 }
 
 export interface JobRecord {
@@ -464,4 +484,62 @@ export interface GitHubPullRequest {
   state: 'open' | 'closed' | 'merged';
   isDraft: boolean;
   mergeable?: boolean | null;
+}
+
+export interface FigmaWatchNodeInfo {
+  id: string;
+  name: string;
+  type: string;
+}
+
+export interface FigmaBaselineSnapshot {
+  fileKey: string;
+  nodeId: string | null;
+  figmaUrl: string;
+  source: 'rest_versions' | 'desktop_mcp';
+  versionId: string | null;
+  versionLabel: string | null;
+  lastModified: string | null;
+  author: string | null;
+  metadataHash: string | null;
+  variablesHash: string | null;
+  nodes: FigmaWatchNodeInfo[];
+  variables: Record<string, string>;
+  capturedAt: string;
+}
+
+export interface FigmaWatchStateRecord {
+  watchKey: string;
+  fileKey: string;
+  nodeId: string | null;
+  figmaUrl: string;
+  lastSource: 'rest_versions' | 'desktop_mcp';
+  lastVersionId: string | null;
+  lastMetadataHash: string | null;
+  lastVariablesHash: string | null;
+  baseline: FigmaBaselineSnapshot;
+  lastCheckedAt: string;
+  lastError: string | null;
+}
+
+export type FigmaChangeProposalStatus = 'pending_approval' | 'approved' | 'dismissed';
+
+export interface FigmaChangeProposalRecord {
+  id: string;
+  watchKey: string;
+  fileKey: string;
+  nodeId: string | null;
+  figmaUrl: string;
+  detectionMode: 'rest_versions' | 'desktop_mcp';
+  fromVersionId: string | null;
+  toVersionId: string | null;
+  author: string | null;
+  title: string;
+  summary: string[];
+  diffMarkdown: string;
+  nextBaseline: FigmaBaselineSnapshot;
+  status: FigmaChangeProposalStatus;
+  jobId: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
 }

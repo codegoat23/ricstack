@@ -1,4 +1,4 @@
-import type { RicStackConfig } from '@ricstack/core';
+import type { ArchitectureMilestone, RicStackConfig } from '@ricstack/core';
 
 function formatProjectContext(config: RicStackConfig, instructions: string | null): string {
   const stackLines: string[] = [];
@@ -151,6 +151,7 @@ export function buildArchitectPrompts(
     'Produce a pragmatic, minimal system architecture blueprint (`ArchitectureOutput`) via `submit_output` that implements the specification and Figma design cleanly.',
     'You have read-only access to the job worktree.',
     'Define stack choices (reusing existing repo conventions), directory layout, module boundaries, data model, API routes/interfaces, verification plan, and risks.',
+    'For multi-module features or greenfield applications, also include an ordered `milestones` array (e.g. M1 Scaffold & Design System, M2 Core Data & API, M3 UI Screens & Figma Fidelity, M4 Tests & Verification) so the Builder can implement and commit incrementally without exhausting a single turn.',
   ].join('\n');
 
   const userPrompt = [
@@ -168,6 +169,13 @@ export function buildArchitectPrompts(
   return { systemPrompt, userPrompt };
 }
 
+export interface BuilderMilestoneContext {
+  index: number;
+  total: number;
+  milestone: ArchitectureMilestone;
+  completedIds: string[];
+}
+
 export function buildBuilderPrompts(
   config: RicStackConfig,
   instructions: string | null,
@@ -177,12 +185,15 @@ export function buildBuilderPrompts(
   branch: string,
   designBriefMarkdown: string | null = null,
   architectureMarkdown: string | null = null,
+  milestoneContext: BuilderMilestoneContext | null = null,
 ): { systemPrompt: string; userPrompt: string } {
   const checkSummary = config.checks.gate.map((c) => `- ${c.name}: \`${c.command}\``).join('\n');
 
   const systemPrompt = [
     'You are the RicStack Builder Agent (Stage 4).',
-    'Implement the specification (and Architecture & Figma Design Brief when provided) cleanly inside your isolated Git worktree, run validation checks, commit your work on the job branch, and report via `submit_output`.',
+    milestoneContext
+      ? `You are executing Milestone ${milestoneContext.index + 1} of ${milestoneContext.total} (${milestoneContext.milestone.id}: ${milestoneContext.milestone.title}). Implement this milestone cleanly inside your isolated Git worktree, verify its deliverables, commit your work on the job branch, and report via \`submit_output\`.`
+      : 'Implement the specification (and Architecture & Figma Design Brief when provided) cleanly inside your isolated Git worktree, run validation checks, commit your work on the job branch, and report via `submit_output`.',
     '',
     'Hard safety & workflow rules:',
     `- You are working on branch \`${branch}\`. NEVER run \`git push\`, NEVER use GitHub APIs/CLIs, and NEVER touch \`${config.git.baseBranch}\`. The Orchestrator owns all remote pushes and PRs.`,
@@ -194,10 +205,23 @@ export function buildBuilderPrompts(
     `Deterministic gate checks that will run after you finish:\n${checkSummary}`,
   ].join('\n');
 
+  const milestoneSection = milestoneContext
+    ? [
+        `\n## Active Milestone (${milestoneContext.index + 1}/${milestoneContext.total}): ${milestoneContext.milestone.id} — ${milestoneContext.milestone.title}`,
+        `Goal: ${milestoneContext.milestone.goal}`,
+        `Deliverables:\n${milestoneContext.milestone.deliverables.map((d) => `- ${d}`).join('\n')}`,
+        `Verification: ${milestoneContext.milestone.verification}`,
+        ...(milestoneContext.completedIds.length > 0
+          ? [`Already completed milestones in this worktree: ${milestoneContext.completedIds.join(', ')}`]
+          : []),
+      ].join('\n')
+    : '';
+
   const userPrompt = [
     formatProjectContext(config, instructions),
     '',
     `## Build Round ${round}`,
+    milestoneSection,
     '',
     '## Specification',
     specMarkdown,
@@ -207,7 +231,9 @@ export function buildBuilderPrompts(
       ? `\n## Feedback / Failures To Address This Round\n${feedbackSections.join('\n\n---\n\n')}`
       : '',
     '',
-    'Implement the requirements, run the validation commands, commit all changes cleanly, and call `submit_output`.',
+    milestoneContext
+      ? `Complete Milestone ${milestoneContext.milestone.id}, verify its deliverables, commit all changes cleanly, and call \`submit_output\`.`
+      : 'Implement the requirements, run the validation commands, commit all changes cleanly, and call `submit_output`.',
   ]
     .filter(Boolean)
     .join('\n');

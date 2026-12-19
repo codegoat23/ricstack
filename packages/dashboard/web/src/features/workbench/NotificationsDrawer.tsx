@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Bell, Cpu, Info, Layers, ShieldAlert } from '@/components/icons';
+import { Bell, Cpu, Figma, Info, Layers, ShieldAlert } from '@/components/icons';
 import { Queue } from '@/components/ai-elements/queue';
 import { Drawer, DrawerContent } from '@/components/arc/drawer/drawer';
 import { NotificationList, type NotificationFeedItem } from '@/components/space-ui/notification-list';
@@ -10,6 +10,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   ACTIVE_STAGES,
   WAITING_STAGES,
+  type FigmaChangeProposal,
   type JobEventItem,
   type JobSummary,
   type NotificationItem,
@@ -29,6 +30,10 @@ export interface NotificationsDrawerProps {
   onSelectJob: (jobId: string) => void;
   events: JobEventItem[];
   notifications: NotificationItem[];
+  figmaProposals?: FigmaChangeProposal[];
+  actionBusy?: boolean;
+  onApproveFigmaProposal?: (proposalId: string) => Promise<void>;
+  onDismissFigmaProposal?: (proposalId: string) => Promise<void>;
 }
 
 const SECTION_HEADER: Record<DrawerSection, { title: string; description: string }> = {
@@ -56,6 +61,10 @@ export function NotificationsDrawer({
   onSelectJob,
   events,
   notifications,
+  figmaProposals = [],
+  actionBusy = false,
+  onApproveFigmaProposal,
+  onDismissFigmaProposal,
 }: NotificationsDrawerProps) {
   const [section, setSection] = React.useState<DrawerSection>('queue');
 
@@ -133,6 +142,56 @@ export function NotificationsDrawer({
               </TabsTrigger>
             </TabsList>
           </Tabs>
+
+          {figmaProposals.length > 0 && section !== 'info' && (
+            <div className="space-y-2">
+              {figmaProposals.map((proposal) => (
+                <div
+                  key={proposal.id}
+                  className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Figma className="h-4 w-4 shrink-0 text-foreground" />
+                      <span className="truncate font-semibold text-foreground">
+                        {proposal.title}
+                      </span>
+                    </div>
+                    <Badge variant="warning" className="shrink-0 text-[9px]">
+                      Figma edit
+                    </Badge>
+                  </div>
+                  <ul className="space-y-0.5 text-[11px] text-muted-foreground">
+                    {proposal.summary.map((item, idx) => (
+                      <li key={idx}>• {item}</li>
+                    ))}
+                  </ul>
+                  <div className="flex items-center justify-end gap-2 pt-0.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={actionBusy}
+                      onClick={() => void onDismissFigmaProposal?.(proposal.id)}
+                    >
+                      Dismiss
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={actionBusy}
+                      onClick={async () => {
+                        await onApproveFigmaProposal?.(proposal.id);
+                        onOpenChange(false);
+                      }}
+                    >
+                      Approve &amp; Implement
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           {section === 'queue' && (
             <Queue

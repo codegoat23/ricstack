@@ -1,36 +1,40 @@
 import * as React from 'react';
-import { Activity, Bell, Code2, FlaskConical, Layers, Plus, Wrench } from '@/components/icons';
+import { Bell, Plus } from '@/components/icons';
 import { Confirmation } from '@/components/ai-elements/confirmation';
 import { Plan } from '@/components/ai-elements/plan';
-import {
-  GlassButtonGroup,
-  GlassButtonGroupItem,
-} from '@/components/liquid-glass/glass-button-group';
+import { GlassToaster } from '@/components/liquid-glass/glass-toast';
 import { Button } from '@/components/ui/button';
 import { ApprovalPage } from '@/features/approvals/ApprovalPage';
 import { PipelineBoardView } from '@/features/board/PipelineBoardView';
 import { ConfigSidebar } from '@/features/config/ConfigSidebar';
+import { ConnectAuthDialog, type AuthTarget } from '@/features/config/ConnectAuthDialog';
+import { AgentOrchestratorPanel } from '@/features/operations/AgentOrchestratorPanel';
+import { RollingNumber } from '@/features/operations/ops-motion';
+import { formatCompactTokens, OpsPanel, OpsTabs, StatCard } from '@/features/operations/ops-ui';
+import { OperationsProvidersTab } from '@/features/operations/OperationsProvidersTab';
+import { OperationsUsageTab } from '@/features/operations/OperationsUsageTab';
+import { OperationsWorkflowsTab } from '@/features/operations/OperationsWorkflowsTab';
 import { SubmitIdeaDialog } from '@/features/submissions/SubmitIdeaDialog';
-import { ActivityTab } from '@/features/workbench/ActivityTab';
-import { ChecksTerminalTab } from '@/features/workbench/ChecksTerminalTab';
 import { CodeArtifactsTab } from '@/features/workbench/CodeArtifactsTab';
 import { NotificationsDrawer } from '@/features/workbench/NotificationsDrawer';
 import { OrchestratorChatFloat } from '@/features/workbench/OrchestratorChatFloat';
-import { ToolsNotificationsTab } from '@/features/workbench/ToolsNotificationsTab';
 import { TopBar } from '@/features/workbench/TopBar';
 import { api } from '@/lib/api';
+import { notify } from '@/lib/toast';
 import {
   ACTIVE_STAGES,
   WAITING_STAGES,
   type DashboardConfigResponse,
+  type FigmaWatchStatusResponse,
   type JobDetailResponse,
   type JobEventItem,
   type JobSummary,
   type NotificationItem,
   type OverviewResponse,
 } from '@/lib/types';
+import { formatCurrency } from '@/lib/utils';
 
-type WorkspaceTab = 'activity' | 'plan' | 'code' | 'checks' | 'tools';
+type OperationsTab = 'overview' | 'workflows' | 'plan' | 'code' | 'usage' | 'providers';
 
 export function App() {
   const approvalMatch = /^\/approvals\/([^/]+)$/.exec(window.location.pathname);
@@ -40,21 +44,24 @@ export function App() {
 
   const [theme, setTheme] = React.useState<'dark' | 'light'>('dark');
   const [viewMode, setViewMode] = React.useState<'workbench' | 'board'>('workbench');
-  const [activeTab, setActiveTab] = React.useState<WorkspaceTab>('activity');
+  const [activeTab, setActiveTab] = React.useState<OperationsTab>('overview');
   const [overview, setOverview] = React.useState<OverviewResponse | null>(null);
   const [configData, setConfigData] = React.useState<DashboardConfigResponse | null>(null);
+  const [figmaWatch, setFigmaWatch] = React.useState<FigmaWatchStatusResponse | null>(null);
+  const [figmaWatchBusy, setFigmaWatchBusy] = React.useState(false);
   const [jobs, setJobs] = React.useState<JobSummary[]>([]);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [detail, setDetail] = React.useState<JobDetailResponse | null>(null);
   const [connected, setConnected] = React.useState(false);
   const [submitOpen, setSubmitOpen] = React.useState(false);
   const [drawerOpen, setDrawerOpen] = React.useState(false);
+  const [authTarget, setAuthTarget] = React.useState<AuthTarget | null>(null);
   const [activity, setActivity] = React.useState<{
     events: JobEventItem[];
     notifications: NotificationItem[];
   }>({ events: [], notifications: [] });
   const [actionBusy, setActionBusy] = React.useState(false);
-  const [actionBanner, setActionBanner] = React.useState<string | null>(null);
+  const jobStagesRef = React.useRef<Map<string, string>>(new Map());
 
   React.useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -69,6 +76,11 @@ export function App() {
       ]);
       setOverview(ov);
       setJobs(list.jobs);
+      for (const j of list.jobs) {
+        if (!jobStagesRef.current.has(j.id)) {
+          jobStagesRef.current.set(j.id, j.stage);
+        }
+      }
       setActivity(act);
       setSelectedId((prev) => prev ?? list.jobs[0]?.id ?? null);
     } catch {
@@ -94,17 +106,87 @@ export function App() {
     }
   }, []);
 
+  const refreshFigmaWatch = React.useCallback(async () => {
+    try {
+      const w = await api.getFigmaWatch();
+      setFigmaWatch(w);
+    } catch {
+      // Optional
+    }
+  }, []);
+
   React.useEffect(() => {
     void refreshList();
     void refreshConfig();
+    void refreshFigmaWatch();
     const es = new EventSource('/api/events');
     es.addEventListener('connected', () => setConnected(true));
-    es.addEventListener('job_updated', () => void refreshList());
+    es.addEventListener('job_updated', (ev) => {
+      try {
+        const updated = JSON.parse((ev as MessageEvent).data) as JobSummary;
+        const prevStage = jobStagesRef.current.get(updated.id);
+        jobStagesRef.current.set(updated.id, updated.stage);
+        if (prevStage && prevStage !== updated.stage) {
+          if (updated.stage === 'merged') {
+            notify.success('Pull request merged', `${updated.issueTitle} (${updated.id})`);
+          } else if (updated.stage === 'awaiting_approval') {
+            notify.warning(
+              'Approval required',
+              `${updated.issueTitle} paused at ${updated.pendingCheckpoint ?? 'checkpoint'}`,
+              {
+                action: {
+                  label: 'Inspect',
+                  onAction: () => {
+                    setSelectedId(updated.id);
+                    setViewMode('workbench');
+                  },
+                },
+              },
+            );
+          } else if (updated.stage === 'needs_human') {
+            notify.warning('Needs human input', updated.issueTitle);
+          } else if (updated.stage === 'rejected') {
+            notify.error('Job rejected', updated.issueTitle);
+          }
+        }
+      } catch {
+        // ignore parse errors
+      }
+      void refreshList();
+    });
     es.addEventListener('job_event', () => void refreshList());
-    es.addEventListener('config_updated', () => void refreshConfig());
+    es.addEventListener('config_updated', () => {
+      void refreshConfig();
+      void refreshFigmaWatch();
+    });
+    es.addEventListener('auth_updated', () => {
+      void refreshConfig();
+      void refreshList();
+    });
+    es.addEventListener('figma_watch_updated', () => void refreshFigmaWatch());
+    es.addEventListener('figma_change_detected', (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as {
+          proposal?: { title?: string; summary?: string[] };
+        };
+        notify.warning(
+          data.proposal?.title ?? 'Figma design updated',
+          data.proposal?.summary?.[0] ?? 'Review detected changes and approve to implement.',
+          {
+            action: {
+              label: 'Review',
+              onAction: () => setDrawerOpen(true),
+            },
+          },
+        );
+      } catch {
+        // ignore
+      }
+      void refreshFigmaWatch();
+    });
     es.onerror = () => setConnected(false);
     return () => es.close();
-  }, [refreshList, refreshConfig]);
+  }, [refreshList, refreshConfig, refreshFigmaWatch]);
 
   React.useEffect(() => {
     if (!selectedId) {
@@ -119,9 +201,89 @@ export function App() {
     [jobs],
   );
 
+  const pendingFigmaProposals = React.useMemo(
+    () => (figmaWatch?.proposals ?? []).filter((p) => p.status === 'pending_approval'),
+    [figmaWatch],
+  );
+
   const attentionCount = React.useMemo(
-    () => jobs.filter((j) => WAITING_STAGES.has(j.stage)).length,
-    [jobs],
+    () => jobs.filter((j) => WAITING_STAGES.has(j.stage)).length + pendingFigmaProposals.length,
+    [jobs, pendingFigmaProposals.length],
+  );
+
+  const handleCheckFigmaWatch = React.useCallback(async () => {
+    setFigmaWatchBusy(true);
+    try {
+      const res = await api.checkFigmaWatchNow();
+      setFigmaWatch(res.watch);
+      return res;
+    } finally {
+      setFigmaWatchBusy(false);
+    }
+  }, []);
+
+  const handleApproveFigmaProposal = React.useCallback(
+    async (proposalId: string) => {
+      setActionBusy(true);
+      try {
+        const res = await api.approveFigmaProposal(proposalId);
+        setFigmaWatch(res.watch);
+        setSelectedId(res.job.id);
+        notify.success(
+          'Figma sync started',
+          `Approved "${res.proposal.title}" → job ${res.job.id}`,
+        );
+        await refreshList();
+      } catch (err) {
+        notify.error('Figma sync failed', (err as Error).message);
+        throw err;
+      } finally {
+        setActionBusy(false);
+      }
+    },
+    [refreshList],
+  );
+
+  const handleDismissFigmaProposal = React.useCallback(async (proposalId: string) => {
+    setActionBusy(true);
+    try {
+      const res = await api.dismissFigmaProposal(proposalId);
+      setFigmaWatch(res.watch);
+      notify.info('Figma change dismissed', 'Baseline updated — waiting for next edit.');
+    } catch (err) {
+      notify.error('Could not dismiss proposal', (err as Error).message);
+    } finally {
+      setActionBusy(false);
+    }
+  }, []);
+
+  const overviewStats = React.useMemo(() => {
+    if (!detail) return null;
+    const uniqueRoles = new Set(detail.usage.map((u) => u.role));
+    const totalTokens = detail.usage.reduce((s, u) => s + u.inputTokens + u.outputTokens, 0);
+    return {
+      rolesRun: uniqueRoles.size,
+      calls: detail.usage.length,
+      tokens: totalTokens,
+      costUsd: detail.job.costUsd,
+    };
+  }, [detail]);
+
+  const opsTabs = React.useMemo(
+    () =>
+      [
+        { value: 'overview', label: 'Overview' },
+        { value: 'workflows', label: 'Workflows', count: detail?.events.length },
+        { value: 'plan', label: 'Plan & Design' },
+        { value: 'code', label: 'Code & Diff', count: detail?.artifacts.length },
+        { value: 'usage', label: 'Usage', count: detail?.usage.length },
+        {
+          value: 'providers',
+          label: 'Providers',
+          count: 6 + (configData?.config.mcp.servers.length ?? 0),
+        },
+      ] as const,
+    [detail?.events.length, detail?.artifacts.length, detail?.usage.length, configData?.config.mcp.servers.length],
   );
 
   const handleApprovalDecision = async (
@@ -130,15 +292,17 @@ export function App() {
   ) => {
     if (!detail) return;
     setActionBusy(true);
-    setActionBanner(null);
     try {
       const action = decision === 'changes' ? 'feedback' : decision;
       const res = await api.submitJobAction(detail.job.id, action, comment);
-      setActionBanner(`Applied "${decision}" → job is now in stage: ${res.job.stage}.`);
+      notify.success(
+        `Decision applied (${decision})`,
+        `Job ${detail.job.id} moved to ${res.job.stage}.`,
+      );
       await refreshList();
       await refreshDetail(detail.job.id);
     } catch (err) {
-      setActionBanner(`Error: ${(err as Error).message}`);
+      notify.error('Decision failed', (err as Error).message);
     } finally {
       setActionBusy(false);
     }
@@ -172,16 +336,50 @@ export function App() {
         </div>
       ) : (
         <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {detail ? (
-                <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
-                  <div className="mx-auto w-full max-w-5xl space-y-4">
-                    {actionBanner && (
-                      <div className="rounded-lg border border-primary/40 bg-primary/10 px-3 py-2 text-xs text-primary">
-                        {actionBanner}
-                      </div>
-                    )}
+          {detail && overviewStats ? (
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 pb-24">
+              <div className="mx-auto w-full max-w-5xl space-y-6">
+                {/* Krietas-style Horizontal Pill Chip Tabs */}
+                <OpsTabs tabs={opsTabs} value={activeTab} onChange={setActiveTab} />
 
-                    {(detail.job.stage === 'awaiting_approval' || detail.job.stage === 'needs_human') &&
+                {/* 1. OVERVIEW */}
+                {activeTab === 'overview' && (
+                  <div className="space-y-6">
+                    <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+                      <StatCard
+                        label="Agents reported"
+                        value={`${overviewStats.rolesRun}`}
+                        sublabel={`Stage: ${detail.job.stage}`}
+                      />
+                      <StatCard
+                        label="Model calls"
+                        value={<RollingNumber value={overviewStats.calls} />}
+                        sublabel={`Round ${detail.job.round} of ${detail.job.roundLimit}`}
+                      />
+                      <StatCard
+                        label="Tokens used"
+                        value={
+                          <RollingNumber
+                            value={overviewStats.tokens}
+                            format={formatCompactTokens}
+                          />
+                        }
+                        sublabel="Input + output"
+                      />
+                      <StatCard
+                        label="Estimated cost"
+                        value={
+                          <RollingNumber
+                            value={overviewStats.costUsd}
+                            format={formatCurrency}
+                          />
+                        }
+                        sublabel={`Workspace: ${formatCurrency(overview?.totalCostUsd ?? 0)}`}
+                      />
+                    </div>
+
+                    {(detail.job.stage === 'awaiting_approval' ||
+                      detail.job.stage === 'needs_human') &&
                       overview?.interactiveEnabled && (
                         <Confirmation
                           checkpoint={detail.job.pendingCheckpoint ?? 'escalation'}
@@ -195,97 +393,143 @@ export function App() {
                         />
                       )}
 
-                    <div className="space-y-4">
-                      <div className="flex justify-center overflow-x-auto py-1">
-                        <GlassButtonGroup
-                          aria-label="Workspace sections"
-                          size="sm"
-                          tempo="quick"
-                          className={
-                            theme === 'dark'
-                              ? 'bg-zinc-900 text-zinc-300'
-                              : 'bg-white text-zinc-700'
-                          }
-                        >
-                          {(
-                            [
-                              { id: 'activity', label: 'Activity & Chat', Icon: Activity },
-                              { id: 'plan', label: 'Plan & Design', Icon: Layers },
-                              { id: 'code', label: 'Code & Artifacts', Icon: Code2 },
-                              { id: 'checks', label: 'Checks & Terminal', Icon: FlaskConical },
-                              { id: 'tools', label: 'Tasks & Tools', Icon: Wrench },
-                            ] as const
-                          ).map(({ id, label, Icon }) => {
-                            const selected = activeTab === id;
-                            return (
-                              <GlassButtonGroupItem
-                                key={id}
-                                aria-label={label}
-                                title={label}
-                                aria-pressed={selected}
-                                onClick={() => setActiveTab(id)}
-                                className={`px-0 ${
-                                  selected
-                                    ? theme === 'dark'
-                                      ? 'bg-white/15 text-white ring-1 ring-white/45'
-                                      : 'bg-zinc-950/12 text-zinc-950 ring-1 ring-zinc-950/35'
-                                    : theme === 'dark'
-                                      ? 'text-zinc-400 hover:text-zinc-100'
-                                      : 'text-zinc-600 hover:text-zinc-950'
-                                }`}
-                              >
-                                <Icon
-                                  className="h-3.5 w-3.5"
-                                  weight={selected ? 'Filled' : 'Outline'}
-                                />
-                              </GlassButtonGroupItem>
-                            );
-                          })}
-                        </GlassButtonGroup>
-                      </div>
+                    <AgentOrchestratorPanel detail={detail} />
 
-                      {activeTab === 'activity' && <ActivityTab detail={detail} />}
-
-                      {activeTab === 'plan' && (
-                        <Plan
-                          spec={detail.structured.spec}
-                          architecture={detail.structured.architecture}
-                          designBrief={detail.structured.designBrief}
-                          build={detail.structured.build}
-                        />
-                      )}
-
-                      {activeTab === 'code' && <CodeArtifactsTab detail={detail} />}
-
-                      {activeTab === 'checks' && <ChecksTerminalTab detail={detail} />}
-
-                      {activeTab === 'tools' && <ToolsNotificationsTab detail={detail} />}
-                    </div>
+                    <OperationsWorkflowsTab
+                      detail={detail}
+                      compact
+                      onViewAll={() => setActiveTab('workflows')}
+                    />
                   </div>
-                </div>
-            ) : (
-              <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-                <div className="text-sm font-medium text-foreground">No factory job selected</div>
-                <p className="max-w-md text-xs text-muted-foreground">
-                  Open the Factory Queue drawer on the top right to pick a job, or launch a new
-                  autonomous build from an Application Idea + Figma Design URL.
-                </p>
-                <div className="mt-1 flex items-center gap-2">
-                  <Button type="button" variant="outline" size="sm" onClick={() => setDrawerOpen(true)}>
-                    <Bell className="h-3.5 w-3.5" />
-                    Open Queue &amp; Activity
-                  </Button>
-                  <Button type="button" size="sm" onClick={() => setSubmitOpen(true)}>
-                    <Plus className="h-3.5 w-3.5" />
-                    New Idea
-                  </Button>
-                </div>
+                )}
+
+                {/* 2. WORKFLOWS */}
+                {activeTab === 'workflows' && <OperationsWorkflowsTab detail={detail} />}
+
+                {/* 3. PLAN & DESIGN */}
+                {activeTab === 'plan' && (
+                  <div className="space-y-6">
+                    {(() => {
+                      const imageArtifacts = detail.artifacts.filter((a) =>
+                        /(?:^figma-screenshot\.png$|^round-\d+\/preview-.*\.png$)/.test(a),
+                      );
+                      if (imageArtifacts.length === 0) return null;
+                      return (
+                        <OpsPanel
+                          title="Visual comparison · Figma vs Live Preview"
+                          subtitle="Real PNG snapshots inspected by the Design Inspector and multimodal UI/UX Reviewer."
+                        >
+                          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                            {imageArtifacts.map((relPath) => {
+                              const isFigma = relPath === 'figma-screenshot.png';
+                              const src = `/api/jobs/${encodeURIComponent(detail.job.id)}/artifacts-raw/${encodeURIComponent(relPath)}`;
+                              return (
+                                <figure
+                                  key={relPath}
+                                  className="overflow-hidden rounded-xl border border-border bg-surface"
+                                >
+                                  <figcaption className="flex items-center justify-between border-b border-border px-3 py-2 text-[11px] font-medium text-foreground">
+                                    <span>{isFigma ? 'Target Figma Design' : relPath}</span>
+                                    <span className="font-mono text-[10px] text-muted-foreground">
+                                      PNG
+                                    </span>
+                                  </figcaption>
+                                  <img
+                                    src={src}
+                                    alt={isFigma ? 'Figma design screenshot' : relPath}
+                                    className="max-h-72 w-full object-contain bg-background p-2"
+                                  />
+                                </figure>
+                              );
+                            })}
+                          </div>
+                        </OpsPanel>
+                      );
+                    })()}
+                    <OpsPanel
+                      title="Plan, architecture & Figma design brief"
+                      subtitle={`${detail.job.issueTitle} · ${detail.job.id}`}
+                    >
+                      <Plan
+                        spec={detail.structured.spec}
+                        architecture={detail.structured.architecture}
+                        designBrief={detail.structured.designBrief}
+                        build={detail.structured.build}
+                      />
+                    </OpsPanel>
+                  </div>
+                )}
+
+                {/* 4. CODE & DIFF */}
+                {activeTab === 'code' && (
+                  <OpsPanel
+                    title="Code diff & generated artifacts"
+                    subtitle={`Branch ${detail.job.branch} · ${detail.artifacts.length} artifacts`}
+                  >
+                    <CodeArtifactsTab detail={detail} />
+                  </OpsPanel>
+                )}
+
+                {/* 5. USAGE */}
+                {activeTab === 'usage' && <OperationsUsageTab detail={detail} />}
+
+                {/* 6. PROVIDERS */}
+                {activeTab === 'providers' && (
+                  <OperationsProvidersTab
+                    configData={configData}
+                    detail={detail}
+                    onOpenAuth={setAuthTarget}
+                  />
+                )}
               </div>
-            )}
-          </main>
+            </div>
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+              <div className="text-sm font-medium text-foreground">No factory job selected</div>
+              <p className="max-w-md text-xs text-muted-foreground">
+                Open the Factory Queue drawer on the top right to pick a job, or launch a new
+                autonomous build from an Application Idea + Figma Design URL.
+              </p>
+              <div className="mt-1 flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDrawerOpen(true)}
+                >
+                  <Bell className="h-3.5 w-3.5" />
+                  Open Queue &amp; Activity
+                </Button>
+                <Button type="button" size="sm" onClick={() => setSubmitOpen(true)}>
+                  <Plus className="h-3.5 w-3.5" />
+                  New Idea
+                </Button>
+              </div>
+            </div>
+          )}
+        </main>
       )}
 
-      <ConfigSidebar configData={configData} onConfigSaved={setConfigData} />
+      <ConfigSidebar
+        configData={configData}
+        figmaWatch={figmaWatch}
+        figmaWatchBusy={figmaWatchBusy}
+        interactiveEnabled={Boolean(overview?.interactiveEnabled)}
+        onConfigSaved={setConfigData}
+        onOpenAuth={setAuthTarget}
+        onCheckFigmaWatch={handleCheckFigmaWatch}
+        onApproveFigmaProposal={handleApproveFigmaProposal}
+        onDismissFigmaProposal={handleDismissFigmaProposal}
+      />
+
+      <ConnectAuthDialog
+        target={authTarget}
+        onClose={() => setAuthTarget(null)}
+        onAuthenticated={() => {
+          void refreshConfig();
+          void refreshList();
+        }}
+      />
 
       <NotificationsDrawer
         open={drawerOpen}
@@ -300,6 +544,10 @@ export function App() {
         }}
         events={activity.events}
         notifications={activity.notifications}
+        figmaProposals={pendingFigmaProposals}
+        actionBusy={actionBusy}
+        onApproveFigmaProposal={handleApproveFigmaProposal}
+        onDismissFigmaProposal={handleDismissFigmaProposal}
       />
 
       <OrchestratorChatFloat
@@ -310,6 +558,9 @@ export function App() {
         actionBusy={actionBusy}
         onDecision={handleApprovalDecision}
         onOpenSubmit={() => setSubmitOpen(true)}
+        figmaProposals={pendingFigmaProposals}
+        onApproveFigmaProposal={handleApproveFigmaProposal}
+        onDismissFigmaProposal={handleDismissFigmaProposal}
       />
 
       <SubmitIdeaDialog
@@ -319,9 +570,12 @@ export function App() {
         onSubmitted={(job) => {
           setSelectedId(job.id);
           setViewMode('workbench');
+          notify.success('Build job queued', `${job.issueTitle} (${job.id})`);
           void refreshList();
         }}
       />
+
+      <GlassToaster side="bottom" align="center" title="Notifications" />
     </div>
   );
 }

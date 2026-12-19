@@ -1,5 +1,6 @@
 import { SecretRedactor, type TokenUsage } from '@ricstack/core';
 import type { ProviderMessage, ProviderRegistry } from '@ricstack/providers';
+import type { McpToolBridge } from './mcp-bridge.js';
 import { buildToolsForCapability, executeWorkspaceTool } from './tools.js';
 import type { AgentRunRequest, AgentRunResult, AgentRuntime } from './types.js';
 
@@ -7,6 +8,48 @@ export interface NativeToolRuntimeOptions {
   providers: ProviderRegistry;
   redactor?: SecretRedactor;
   defaultMaxSteps?: number;
+  mcpBridge?: McpToolBridge;
+  /** Approximate character budget before older tool outputs are compacted. Default: 180,000. */
+  maxContextChars?: number;
+}
+
+function estimateMessagesChars(messages: ProviderMessage[]): number {
+  let total = 0;
+  for (const m of messages) {
+    total += (m.content ?? '').length;
+    if (m.role === 'assistant' && m.toolCalls) {
+      total += JSON.stringify(m.toolCalls).length;
+    }
+  }
+  return total;
+}
+
+/**
+ * Compacts older tool outputs in-place while strictly preserving the system prompt,
+ * original user task prompt, and the most recent turns so large multi-file full-app
+ * builds do not overflow provider context windows.
+ */
+export function compactConversationMessages(
+  messages: ProviderMessage[],
+  maxContextChars: number,
+  keepRecentCount = 12,
+): boolean {
+  if (estimateMessagesChars(messages) <= maxContextChars) return false;
+  const cutoff = Math.max(2, messages.length - keepRecentCount);
+  let compactedAny = false;
+
+  for (let i = 2; i < cutoff; i++) {
+    const msg = messages[i]!;
+    if (msg.role === 'tool' && msg.content && msg.content.length > 420) {
+      const head = msg.content.slice(0, 260).replace(/\s+/g, ' ').trim();
+      messages[i] = {
+        ...msg,
+        content: `[compacted earlier ${msg.name ?? 'tool'} output (${msg.content.length} chars): ${head}...]`,
+      };
+      compactedAny = true;
+    }
+  }
+  return compactedAny;
 }
 
 export class NativeToolRuntime implements AgentRuntime {
@@ -14,21 +57,31 @@ export class NativeToolRuntime implements AgentRuntime {
   private readonly providers: ProviderRegistry;
   private readonly redactor: SecretRedactor;
   private readonly defaultMaxSteps: number;
+  private readonly mcpBridge?: McpToolBridge;
+  private readonly maxContextChars: number;
 
   constructor(options: NativeToolRuntimeOptions) {
     this.providers = options.providers;
     this.redactor = options.redactor ?? new SecretRedactor();
-    this.defaultMaxSteps = options.defaultMaxSteps ?? 30;
+    this.defaultMaxSteps = options.defaultMaxSteps ?? 45;
+    this.mcpBridge = options.mcpBridge;
+    this.maxContextChars = options.maxContextChars ?? 180_000;
   }
 
   async run<T>(request: AgentRunRequest<T>): Promise<AgentRunResult<T>> {
     const started = Date.now();
     const maxSteps = request.maxSteps ?? this.defaultMaxSteps;
-    const tools = buildToolsForCapability(request.capability, request.outputSchema);
+    const baseTools = buildToolsForCapability(request.capability, request.outputSchema);
+    const mcpTools = this.mcpBridge ? await this.mcpBridge.discoverTools() : [];
+    const tools = [...baseTools, ...mcpTools];
 
     const messages: ProviderMessage[] = [
       { role: 'system', content: this.redactor.redact(request.systemPrompt) },
-      { role: 'user', content: this.redactor.redact(request.userPrompt) },
+      {
+        role: 'user',
+        content: this.redactor.redact(request.userPrompt),
+        ...(request.images && request.images.length > 0 ? { images: request.images } : {}),
+      },
     ];
 
     const totalUsage: TokenUsage = {
@@ -41,6 +94,7 @@ export class NativeToolRuntime implements AgentRuntime {
     let lastProviderId = 'unknown';
 
     for (let step = 1; step <= maxSteps; step++) {
+      compactConversationMessages(messages, this.maxContextChars);
       const isFinalStep = step === maxSteps;
       const { providerId, response } = await this.providers.complete(request.model, {
         messages,
@@ -113,12 +167,14 @@ export class NativeToolRuntime implements AgentRuntime {
         }
 
         try {
-          const toolResult = await executeWorkspaceTool(tc.name, tc.arguments, {
-            workspaceDir: request.workspaceDir,
-            capability: request.capability,
-            redactor: this.redactor,
-            allocatedPort: request.allocatedPort,
-          });
+          const toolResult = this.mcpBridge?.canHandle(tc.name)
+            ? await this.mcpBridge.callTool(tc.name, tc.arguments)
+            : await executeWorkspaceTool(tc.name, tc.arguments, {
+                workspaceDir: request.workspaceDir,
+                capability: request.capability,
+                redactor: this.redactor,
+                allocatedPort: request.allocatedPort,
+              });
           messages.push({
             role: 'tool',
             toolCallId: tc.id,

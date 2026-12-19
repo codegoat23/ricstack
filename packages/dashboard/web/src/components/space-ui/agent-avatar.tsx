@@ -130,6 +130,7 @@ export interface AgentAvatarProps {
   role: string;
   status?: AgentAvatarStatus;
   size?: number;
+  borderless?: boolean;
   className?: string;
 }
 
@@ -137,6 +138,7 @@ export function AgentAvatar({
   role,
   status = 'idle',
   size = 24,
+  borderless = false,
   className,
 }: AgentAvatarProps) {
   const persona: AgentPersona = AGENT_PERSONAS[role] ?? {
@@ -152,12 +154,13 @@ export function AgentAvatar({
     <span
       title={`${persona.label} (${status})`}
       className={cn(
-        'relative inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full ring-1 ring-border-strong bg-surface',
-        status === 'running' && 'ring-primary/70',
-        status === 'passed' && 'ring-emerald-500/50',
-        status === 'waiting' && 'ring-amber-400/60',
-        status === 'changes' && 'ring-amber-500/60',
-        status === 'failed' && 'ring-rose-500/60',
+        'relative inline-flex shrink-0 items-center justify-center',
+        !borderless && 'overflow-hidden rounded-full ring-1 ring-border-strong bg-surface',
+        !borderless && status === 'running' && 'ring-primary/70',
+        !borderless && status === 'passed' && 'ring-emerald-500/50',
+        !borderless && status === 'waiting' && 'ring-amber-400/60',
+        !borderless && status === 'changes' && 'ring-amber-500/60',
+        !borderless && status === 'failed' && 'ring-rose-500/60',
         className,
       )}
       style={{ width: size, height: size }}

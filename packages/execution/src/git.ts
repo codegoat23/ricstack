@@ -45,6 +45,76 @@ export class GitManager {
     this.offlineLocalRefs = Boolean(options.offlineLocalRefs);
   }
 
+  isOfflineLocalRefs(): boolean {
+    return this.offlineLocalRefs;
+  }
+
+  /**
+   * Initializes an isolated greenfield Git repository for `repoMode: 'create'` jobs
+   * with a clean initial commit on `baseBranch` so worktrees, diffs, and PRs work end-to-end.
+   */
+  static async bootstrapGreenfieldRepo(options: {
+    repoDir: string;
+    projectName: string;
+    cloneUrl?: string;
+    remote?: string;
+    baseBranch?: string;
+    offlineLocalRefs?: boolean;
+  }): Promise<GitManager> {
+    const repoDir = path.resolve(options.repoDir);
+    const remote = options.remote ?? 'origin';
+    const baseBranch = options.baseBranch ?? 'main';
+    const offlineLocalRefs = Boolean(options.offlineLocalRefs);
+
+    fs.mkdirSync(repoDir, { recursive: true });
+    const gitDir = path.join(repoDir, '.git');
+    if (!fs.existsSync(gitDir)) {
+      await runGit(repoDir, ['init', '-b', baseBranch]);
+      const emailCheck = await runGit(repoDir, ['config', 'user.email'], true);
+      if (emailCheck.exitCode !== 0 || !emailCheck.stdout.trim()) {
+        await runGit(repoDir, ['config', 'user.email', 'ricstack@local']);
+        await runGit(repoDir, ['config', 'user.name', 'RicStack Factory']);
+      }
+
+      const readmePath = path.join(repoDir, 'README.md');
+      if (!fs.existsSync(readmePath)) {
+        fs.writeFileSync(
+          readmePath,
+          `# ${options.projectName}\n\nScaffolded autonomously by RicStack.\n`,
+          'utf8',
+        );
+      }
+      const gitignorePath = path.join(repoDir, '.gitignore');
+      if (!fs.existsSync(gitignorePath)) {
+        fs.writeFileSync(
+          gitignorePath,
+          ['node_modules/', 'dist/', '.env', '.env.local', '.ricstack/worktrees/', '.ricstack/state/'].join('\n') + '\n',
+          'utf8',
+        );
+      }
+
+      await runGit(repoDir, ['add', '.']);
+      await runGit(repoDir, ['commit', '-m', 'chore: initial greenfield scaffold']);
+    }
+
+    const mgr = new GitManager(repoDir, { offlineLocalRefs });
+    if (options.cloneUrl) {
+      await mgr.ensureRemote(remote, options.cloneUrl, repoDir);
+      if (!offlineLocalRefs) {
+        const fetchRes = await runGit(repoDir, ['fetch', remote, baseBranch], true);
+        if (fetchRes.exitCode !== 0) {
+          await runGit(repoDir, ['push', '-u', remote, baseBranch], true);
+        }
+      }
+    }
+
+    if (offlineLocalRefs) {
+      await mgr.fetchBranch(remote, baseBranch);
+    }
+
+    return mgr;
+  }
+
   async getRemoteUrl(remote = 'origin'): Promise<string | null> {
     const res = await runGit(this.repoRoot, ['remote', 'get-url', remote], true);
     return res.exitCode === 0 ? res.stdout.trim() : null;
