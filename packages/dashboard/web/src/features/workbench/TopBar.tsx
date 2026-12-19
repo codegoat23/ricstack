@@ -1,0 +1,129 @@
+import * as React from 'react';
+import { Bell, Columns3, Cpu, Moon, Plus, Sun, TerminalSquare } from '@/components/icons';
+import { AgentOrb } from '@/components/space-ui/agent-orb';
+import { StatusBadge } from '@/components/space-ui/status-badge';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import type { OverviewResponse } from '@/lib/types';
+import { formatCurrency } from '@/lib/utils';
+
+export interface TopBarProps {
+  overview: OverviewResponse | null;
+  connected: boolean;
+  activeCount: number;
+  attentionCount: number;
+  totalJobs: number;
+  viewMode: 'workbench' | 'board';
+  onViewModeChange: (mode: 'workbench' | 'board') => void;
+  theme: 'dark' | 'light';
+  onToggleTheme: () => void;
+  onOpenSubmit: () => void;
+  onOpenNotifications: () => void;
+}
+
+export function TopBar({
+  overview,
+  connected,
+  activeCount,
+  attentionCount,
+  totalJobs,
+  viewMode,
+  onViewModeChange,
+  theme,
+  onToggleTheme,
+  onOpenSubmit,
+  onOpenNotifications,
+}: TopBarProps) {
+  return (
+    <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-3.5">
+      <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex h-7 w-7 items-center justify-center rounded-md border border-primary/30 bg-primary/15 text-primary">
+          <Cpu className="h-4 w-4" />
+        </div>
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="text-xs font-semibold tracking-tight text-foreground">RicStack</span>
+          <span className="text-border-strong">/</span>
+          <span className="truncate font-mono text-xs text-muted-foreground">
+            {overview?.projectName ?? 'workspace'}
+          </span>
+        </div>
+        <StatusBadge
+          tone={connected ? 'success' : 'waiting'}
+          pulse={connected}
+          label={connected ? 'SSE Live' : 'Reconnecting'}
+          className="hidden sm:inline-flex"
+        />
+        {activeCount > 0 && (
+          <span className="hidden md:inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+            <AgentOrb active size="sm" />
+            {activeCount} running
+          </span>
+        )}
+      </div>
+
+      <Tabs
+        value={viewMode}
+        onValueChange={(v) => onViewModeChange(v as 'workbench' | 'board')}
+      >
+        <TabsList>
+          <TabsTrigger value="workbench">
+            <TerminalSquare
+              className="h-3.5 w-3.5"
+              weight={viewMode === 'workbench' ? 'Filled' : 'Outline'}
+            />
+            Workbench
+          </TabsTrigger>
+          <TabsTrigger value="board">
+            <Columns3
+              className="h-3.5 w-3.5"
+              weight={viewMode === 'board' ? 'Filled' : 'Outline'}
+            />
+            Board
+          </TabsTrigger>
+        </TabsList>
+      </Tabs>
+
+      <div className="flex items-center gap-2">
+        <Badge variant="outline" className="hidden sm:inline-flex font-mono">
+          {formatCurrency(overview?.totalCostUsd ?? 0)}
+        </Badge>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={onToggleTheme}
+          aria-label="Toggle color theme"
+          title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+        >
+          {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+        </Button>
+        <Button type="button" size="sm" onClick={onOpenSubmit}>
+          <Plus className="h-3.5 w-3.5" />
+          New Idea
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="icon"
+          onClick={onOpenNotifications}
+          aria-label="Open factory queue and notifications"
+          title={`Factory Queue & Notifications (${totalJobs} jobs${attentionCount > 0 ? `, ${attentionCount} awaiting human` : ''})`}
+          className="relative"
+        >
+          <Bell
+            className="h-3.5 w-3.5"
+            weight={attentionCount > 0 ? 'Filled' : 'Outline'}
+          />
+          {attentionCount > 0 ? (
+            <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 font-mono text-[10px] font-semibold leading-none text-zinc-950 shadow-sm">
+              {attentionCount > 9 ? '9+' : attentionCount}
+            </span>
+          ) : activeCount > 0 ? (
+            <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-primary ring-2 ring-surface" />
+          ) : null}
+        </Button>
+      </div>
+    </header>
+  );
+}

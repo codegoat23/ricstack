@@ -1,0 +1,26 @@
+version: 1
+project:
+  name: my-go-service
+  description: Go microservice
+  instructionsFile: .ricstack/instructions.md
+  stack:
+    languages: [go]
+git:
+  baseBranch: main
+  branchPrefix: ricstack/
+  mergeMethod: rebase
+workflow:
+  concurrency: 3
+  maxRounds: 3
+  autoMergeApproved: true
+checks:
+  gate:
+    - name: vet
+      command: go vet ./...
+    - name: test
+      command: go test -race ./...
+protectedPaths:
+  - .ricstack/config.yaml
+  - .ricstack/instructions.md
+  - go.mod
+  - go.sum

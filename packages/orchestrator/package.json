@@ -1,0 +1,27 @@
+{
+  "name": "@ricstack/orchestrator",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --noEmit"
+  },
+  "dependencies": {
+    "@ricstack/core": "0.1.0",
+    "@ricstack/execution": "0.1.0",
+    "@ricstack/figma": "0.1.0",
+    "@ricstack/github": "0.1.0",
+    "@ricstack/notifications": "0.1.0",
+    "@ricstack/persistence": "0.1.0",
+    "@ricstack/providers": "0.1.0",
+    "@ricstack/runtimes": "0.1.0"
+  }
+}

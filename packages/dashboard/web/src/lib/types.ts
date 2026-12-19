@@ -1,0 +1,393 @@
+export type JobStage =
+  | 'intake'
+  | 'needs_info'
+  | 'design_inspect'
+  | 'routing'
+  | 'spec'
+  | 'architect'
+  | 'awaiting_approval'
+  | 'build'
+  | 'gate'
+  | 'review'
+  | 'approve'
+  | 'merging'
+  | 'needs_human'
+  | 'merged'
+  | 'rejected';
+
+export interface IntakeOutput {
+  decision: 'ACCEPT' | 'NEEDS-INFO' | 'REJECT';
+  risk: 'low' | 'medium' | 'high';
+  surfaces: string[];
+  rescoped: boolean;
+  summary: string[];
+  scope: string;
+  rationale: string;
+  questions: string[];
+}
+
+export interface DesignBriefOutput {
+  summary: string[];
+  figmaUrl: string;
+  screens: Array<{ name: string; purpose: string; keyElements: string[] }>;
+  designTokens: {
+    colors: string[];
+    typography: string[];
+    spacing: string[];
+    radii: string[];
+  };
+  components: string[];
+  layoutGuidelines: string[];
+  interactions: string[];
+  openQuestions: string[];
+}
+
+export interface SpecOutput {
+  title: string;
+  summary: string[];
+  context: string;
+  requirements: string[];
+  acceptanceCriteria: Array<{ id: string; description: string; verification: string }>;
+  outOfScope: string[];
+  assumptions: string[];
+}
+
+export interface ArchitectureOutput {
+  summary: string[];
+  stackDecisions: string[];
+  directoryLayout: string[];
+  modules: Array<{ name: string; responsibility: string; paths: string[] }>;
+  dataModel: string[];
+  apiEndpoints: string[];
+  verificationPlan: string[];
+  risks: string[];
+}
+
+export interface BuilderOutput {
+  status: 'READY' | 'BLOCKED';
+  summary: string[];
+  changes: string[];
+  acceptanceCriteria: Array<{ id: string; met: boolean; evidence: string }>;
+  validationCommands: Array<{ command: string; passed: boolean; notes?: string }>;
+  roundNotes: string;
+  blockedReason?: string;
+}
+
+export interface GateCheckStepResult {
+  name: string;
+  command: string;
+  exitCode: number;
+  durationMs: number;
+  passed: boolean;
+  outputTail: string;
+}
+
+export interface StructuredGateResult {
+  verdict: 'PASS' | 'FAIL';
+  commitSha: string;
+  mergeSync: boolean;
+  protectedViolations: string[];
+  steps: GateCheckStepResult[];
+  durationMs: number;
+}
+
+export interface ReviewOutput {
+  verdict: 'PASS' | 'CHANGES';
+  summary: string[];
+  findings: Array<{
+    severity: 'blocking' | 'note';
+    location: string;
+    issue: string;
+    suggestedFix: string;
+  }>;
+  notes: string[];
+}
+
+export interface ApproverOutput {
+  decision: 'APPROVE' | 'ESCALATE';
+  summary: string[];
+  rationale: string;
+  acceptanceCriteriaChecks: Array<{ id: string; met: boolean; evidence: string }>;
+  humanQuestion?: string;
+  filesToInspect?: string[];
+}
+
+export interface JobSummary {
+  id: string;
+  sequence: number;
+  source: 'github_issue' | 'submission';
+  issueNumber: number | null;
+  issueTitle: string;
+  issueUrl: string | null;
+  ideaPrompt: string | null;
+  figmaUrl: string | null;
+  requesterEmail: string | null;
+  repoMode: 'existing' | 'create';
+  targetRepo: string | null;
+  pendingCheckpoint: 'plan' | 'escalation' | 'delivery' | null;
+  prNumber: number | null;
+  prUrl: string | null;
+  branch: string;
+  stage: JobStage;
+  round: number;
+  roundLimit: number;
+  intake: IntakeOutput | null;
+  routing: {
+    risk: string;
+    surfaces: string[];
+    reviewers: Record<string, { runtime: string; model: string }>;
+  } | null;
+  lastGateVerdict: 'PASS' | 'FAIL' | null;
+  lastGateCommitSha: string | null;
+  reviews: Record<string, 'PASS' | 'CHANGES' | 'pending'>;
+  costUsd: number;
+  startedAt: string;
+  updatedAt: string;
+  endedAt: string | null;
+  errorMessage: string | null;
+}
+
+export interface OverviewResponse {
+  projectName: string;
+  totalJobs: number;
+  byStage: Record<string, number>;
+  totalCostUsd: number;
+  interactiveEnabled: boolean;
+}
+
+export interface JobEventItem {
+  id: number;
+  jobId: string;
+  type: string;
+  stage: JobStage;
+  round: number;
+  message: string;
+  payload?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface UsageItem {
+  id?: number;
+  jobId: string;
+  round: number;
+  stage: string;
+  role: string;
+  provider: string;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number;
+  createdAt: string;
+}
+
+export interface NotificationItem {
+  id: number;
+  jobId: string;
+  channel: 'email';
+  recipient: string;
+  template: string;
+  idempotencyKey: string;
+  providerMessageId: string | null;
+  providerThreadId: string | null;
+  status: 'sent' | 'failed';
+  errorMessage: string | null;
+  createdAt: string;
+}
+
+export interface ReviewItem {
+  jobId: string;
+  round: number;
+  reviewer: string;
+  model: string;
+  commitSha: string;
+  verdict: 'PASS' | 'CHANGES';
+  summary: string[];
+  findingsCount: number;
+  createdAt: string;
+}
+
+export interface JobRoundItem {
+  jobId: string;
+  round: number;
+  commitSha: string | null;
+  gateVerdict: 'PASS' | 'FAIL' | null;
+  gateDurationMs: number | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface StructuredArtifacts {
+  intake: IntakeOutput | null;
+  designBrief: DesignBriefOutput | null;
+  figmaSnapshot: Record<string, unknown> | null;
+  spec: SpecOutput | null;
+  architecture: ArchitectureOutput | null;
+  build: BuilderOutput | null;
+  decision: ApproverOutput | null;
+  issueMarkdown: string | null;
+  gateResultsByRound: Record<string, StructuredGateResult>;
+  mergeGateByRound: Record<string, StructuredGateResult>;
+  reviewsByRound: Record<string, Record<string, ReviewOutput>>;
+  feedbackFiles: Array<{ name: string; content: string }>;
+}
+
+export interface JobDetailResponse {
+  job: JobSummary;
+  rounds: JobRoundItem[];
+  reviews: ReviewItem[];
+  usage: UsageItem[];
+  events: JobEventItem[];
+  notifications: NotificationItem[];
+  artifacts: string[];
+  structured: StructuredArtifacts;
+}
+
+export interface JobDiffResponse {
+  available: boolean;
+  branch: string;
+  baseBranch: string;
+  files: Array<{ status: string; path: string; newPath?: string }>;
+  diffText: string;
+  note?: string;
+}
+
+export interface ApprovalTokenVerifyResponse {
+  valid: boolean;
+  reason?: string;
+  checkpoint?: 'plan' | 'escalation' | 'delivery';
+  recipientEmail?: string | null;
+  expiresAt?: string;
+  job?: JobSummary;
+  artifacts?: string[];
+}
+
+export type McpPreset =
+  | 'figma-desktop'
+  | 'figma-remote'
+  | 'github'
+  | 'linear'
+  | 'notion'
+  | 'sentry'
+  | 'custom';
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  preset?: McpPreset;
+  enabled: boolean;
+  transport: 'http' | 'stdio';
+  url?: string;
+  command?: string;
+  args?: string[];
+  authEnvVar?: string;
+  headers?: Record<string, string>;
+}
+
+export interface ParsedFigmaDesignUrl {
+  valid: boolean;
+  fileKey?: string;
+  nodeId?: string;
+  mode?: string;
+  error?: string;
+}
+
+export interface DashboardConfig {
+  version: 1;
+  project: {
+    name: string;
+    description: string;
+  };
+  github: {
+    owner?: string;
+    repo?: string;
+    apiBaseUrl: string;
+    labels: {
+      queue: string;
+      needsInfo: string;
+      needsHuman: string;
+    };
+  };
+  workflow: {
+    concurrency: number;
+    maxRounds: number;
+    autoMergeApproved: boolean;
+    enableArchitectStage: boolean;
+    approvalCheckpoints: {
+      afterArchitecture: boolean;
+      onEscalation: boolean;
+      beforeDelivery: boolean;
+    };
+  };
+  figma: {
+    enabled: boolean;
+    transport: 'http';
+    mcpUrl: string;
+    designUrl?: string;
+  };
+  mcp: {
+    servers: McpServerConfig[];
+  };
+  notifications: {
+    publicBaseUrl: string;
+    approvalTokenTtlHours: number;
+    email: {
+      provider: 'mailmoose' | 'none';
+      apiBaseUrl: string;
+      from?: string;
+      defaultRecipients: string[];
+      confirmNewRecipient: boolean;
+    };
+  };
+}
+
+export interface DashboardConfigResponse {
+  writable: boolean;
+  config: DashboardConfig;
+  envStatus: Record<string, boolean>;
+  figmaParsed: ParsedFigmaDesignUrl | null;
+}
+
+export interface McpTestResponse {
+  ok: boolean;
+  latencyMs: number;
+  serverInfo?: { name?: string; version?: string };
+  toolsCount: number;
+  toolNames: string[];
+  error?: string;
+}
+
+export const ACTIVE_STAGES = new Set<JobStage>([
+  'intake',
+  'design_inspect',
+  'routing',
+  'spec',
+  'architect',
+  'build',
+  'gate',
+  'review',
+  'approve',
+  'merging',
+]);
+
+export const WAITING_STAGES = new Set<JobStage>([
+  'awaiting_approval',
+  'needs_human',
+  'needs_info',
+]);
+
+export const TERMINAL_STAGES = new Set<JobStage>(['merged', 'rejected']);
+
+export const PIPELINE_STAGES: Array<{ id: JobStage; label: string; short: string }> = [
+  { id: 'intake', label: 'Intake', short: 'Intake' },
+  { id: 'design_inspect', label: 'Design MCP', short: 'Figma' },
+  { id: 'routing', label: 'Routing', short: 'Route' },
+  { id: 'spec', label: 'Spec', short: 'Spec' },
+  { id: 'architect', label: 'Architecture', short: 'Arch' },
+  { id: 'build', label: 'Builder', short: 'Build' },
+  { id: 'gate', label: 'Gate', short: 'Gate' },
+  { id: 'review', label: 'Reviewers', short: 'Review' },
+  { id: 'approve', label: 'Approver', short: 'Approve' },
+  { id: 'merged', label: 'Delivered', short: 'Merged' },
+];

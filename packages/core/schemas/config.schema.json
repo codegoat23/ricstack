@@ -1,0 +1,305 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://ricstack.dev/schemas/config.schema.json",
+  "title": "RicStack Repository Configuration",
+  "type": "object",
+  "required": ["version", "project", "checks"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "project": {
+      "type": "object",
+      "required": ["name", "description"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "instructionsFile": { "type": "string", "minLength": 1 },
+        "stack": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "languages": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "frameworks": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "structure": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    "git": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "baseBranch": { "type": "string", "minLength": 1 },
+        "remote": { "type": "string", "minLength": 1 },
+        "branchPrefix": {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^[a-zA-Z0-9._-]+/$"
+        },
+        "mergeMethod": {
+          "type": "string",
+          "enum": ["merge", "squash", "rebase"]
+        },
+        "deleteBranchOnMerge": { "type": "boolean" }
+      }
+    },
+    "github": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owner": { "type": "string", "minLength": 1 },
+        "repo": { "type": "string", "minLength": 1 },
+        "apiBaseUrl": { "type": "string", "minLength": 1 },
+        "labels": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "queue": { "type": "string", "minLength": 1 },
+            "needsInfo": { "type": "string", "minLength": 1 },
+            "needsHuman": { "type": "string", "minLength": 1 }
+          }
+        },
+        "trustedAssociations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]
+          }
+        }
+      }
+    },
+    "workflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "concurrency": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "maxRounds": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "autoMergeApproved": { "type": "boolean" },
+        "requireCleanBase": { "type": "boolean" },
+        "agentTimeoutSec": { "type": "integer", "minimum": 10, "maximum": 3600 },
+        "enableArchitectStage": { "type": "boolean" },
+        "approvalCheckpoints": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "afterArchitecture": { "type": "boolean" },
+            "onEscalation": { "type": "boolean" },
+            "beforeDelivery": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "figma": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "transport": { "type": "string", "enum": ["http"] },
+        "mcpUrl": { "type": "string", "minLength": 1 },
+        "designUrl": { "type": "string" }
+      }
+    },
+    "mcp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "servers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "enabled", "transport"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "minLength": 1, "pattern": "^[a-z0-9-]+$" },
+              "name": { "type": "string", "minLength": 1 },
+              "preset": {
+                "type": "string",
+                "enum": ["figma-desktop", "figma-remote", "github", "linear", "notion", "sentry", "custom"]
+              },
+              "enabled": { "type": "boolean" },
+              "transport": { "type": "string", "enum": ["http", "stdio"] },
+              "url": { "type": "string", "minLength": 1 },
+              "command": { "type": "string", "minLength": 1 },
+              "args": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "authEnvVar": { "type": "string", "pattern": "^[A-Z0-9_]+$" },
+              "headers": {
+                "type": "object",
+                "additionalProperties": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "notifications": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "publicBaseUrl": { "type": "string", "minLength": 1 },
+        "approvalTokenTtlHours": { "type": "integer", "minimum": 1, "maximum": 720 },
+        "email": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provider": { "type": "string", "enum": ["mailmoose", "none"] },
+            "apiBaseUrl": { "type": "string", "minLength": 1 },
+            "from": { "type": "string", "minLength": 1 },
+            "defaultRecipients": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 3 }
+            },
+            "confirmNewRecipient": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "checks": {
+      "type": "object",
+      "required": ["gate"],
+      "additionalProperties": false,
+      "properties": {
+        "setup": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/checkCommand" }
+        },
+        "gate": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/checkCommand" }
+        }
+      }
+    },
+    "protectedPaths": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "surfaces": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "definitions": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defaults": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "intake": { "$ref": "#/definitions/agentTarget" },
+            "designInspector": { "$ref": "#/definitions/agentTarget" },
+            "spec": { "$ref": "#/definitions/agentTarget" },
+            "architect": { "$ref": "#/definitions/agentTarget" },
+            "builder": { "$ref": "#/definitions/agentTarget" },
+            "approver": { "$ref": "#/definitions/agentTarget" }
+          }
+        },
+        "reviewersByRisk": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "low": { "$ref": "#/definitions/reviewerMap" },
+            "medium": { "$ref": "#/definitions/reviewerMap" },
+            "high": { "$ref": "#/definitions/reviewerMap" }
+          }
+        },
+        "reviewersBySurface": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/reviewerMap" }
+        }
+      }
+    },
+    "escalation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "alwaysEscalateSurfaces": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "alwaysEscalatePaths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "rules": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "ports": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "base": { "type": "integer", "minimum": 1024, "maximum": 60000 },
+        "step": { "type": "integer", "minimum": 1, "maximum": 100 }
+      }
+    },
+    "pricingUsdPerMillionTokens": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["input", "output"],
+        "additionalProperties": false,
+        "properties": {
+          "input": { "type": "number", "minimum": 0 },
+          "output": { "type": "number", "minimum": 0 },
+          "cacheRead": { "type": "number", "minimum": 0 },
+          "cacheWrite": { "type": "number", "minimum": 0 }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "checkCommand": {
+      "type": "object",
+      "required": ["name", "command"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "command": { "type": "string", "minLength": 1 },
+        "timeoutSec": { "type": "integer", "minimum": 1, "maximum": 3600 },
+        "cwd": { "type": "string", "minLength": 1 },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "agentTarget": {
+      "type": "object",
+      "required": ["model"],
+      "additionalProperties": false,
+      "properties": {
+        "runtime": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "maxSteps": { "type": "integer", "minimum": 1, "maximum": 200 }
+      }
+    },
+    "reviewerMap": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/definitions/agentTarget" }
+    }
+  }
+}

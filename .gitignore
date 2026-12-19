@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+.ricstack/state/
+.ricstack/jobs/
+.ricstack/worktrees/
+coverage/
+.DS_Store
+Thumbs.db

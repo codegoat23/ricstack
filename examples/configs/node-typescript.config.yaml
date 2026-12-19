@@ -1,0 +1,54 @@
+version: 1
+project:
+  name: my-ts-app
+  description: TypeScript web application
+  instructionsFile: .ricstack/instructions.md
+  stack:
+    languages: [typescript]
+    frameworks: [react]
+git:
+  baseBranch: main
+  remote: origin
+  branchPrefix: ricstack/
+  mergeMethod: squash
+  deleteBranchOnMerge: true
+workflow:
+  concurrency: 2
+  maxRounds: 3
+  autoMergeApproved: false
+checks:
+  setup:
+    - name: install
+      command: npm ci
+  gate:
+    - name: lint
+      command: npm run lint
+    - name: typecheck
+      command: npm run typecheck
+    - name: test
+      command: npm test
+    - name: build
+      command: npm run build
+protectedPaths:
+  - .ricstack/config.yaml
+  - .ricstack/instructions.md
+  - .github/workflows/**
+routing:
+  defaults:
+    intake:   { runtime: native, model: openai:gpt-4.1 }
+    spec:     { runtime: native, model: openai:gpt-4.1 }
+    builder:  { runtime: native, model: openai:gpt-4.1 }
+    approver: { runtime: native, model: openai:gpt-4.1 }
+  reviewersByRisk:
+    low:    { code: { runtime: native, model: openai:gpt-4.1-mini } }
+    medium: { code: { runtime: native, model: openai:gpt-4.1 } }
+    high:   { code: { runtime: native, model: openai:gpt-4.1 } }
+  reviewersBySurface:
+    ui:
+      ux: { runtime: native, model: openai:gpt-4.1-mini }
+      ui: { runtime: native, model: openai:gpt-4.1-mini }
+    security:
+      security: { runtime: native, model: openai:gpt-4.1 }
+escalation:
+  alwaysEscalateSurfaces: [security]
+  alwaysEscalatePaths: ["**/auth/**", "**/billing/**"]

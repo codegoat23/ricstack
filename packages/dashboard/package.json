@@ -1,0 +1,48 @@
+{
+  "name": "@ricstack/dashboard",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/server/index.js",
+  "types": "./dist/server/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/server/index.d.ts",
+      "default": "./dist/server/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b && vite build",
+    "build:server": "tsc -b",
+    "build:web": "vite build",
+    "dev:web": "vite",
+    "typecheck": "tsc -b --noEmit && tsc -p web/tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.0.0",
+    "@ricstack/core": "0.1.0",
+    "@ricstack/execution": "0.1.0",
+    "@ricstack/notifications": "0.1.0",
+    "@ricstack/orchestrator": "0.1.0",
+    "@ricstack/persistence": "0.1.0",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
+    "@usespaceui/squishmoji": "^0.1.0",
+    "bot-avatars": "^0.2.2",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "liquid-gooey": "^0.2.2",
+    "motion": "^12.12.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "reicon-react": "^1.2.7",
+    "tailwind-merge": "^3.3.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.1.7",
+    "vite": "^6.2.0"
+  }
+}

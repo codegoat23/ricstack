@@ -1,0 +1,16 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/core" },
+    { "path": "packages/persistence" },
+    { "path": "packages/providers" },
+    { "path": "packages/runtimes" },
+    { "path": "packages/github" },
+    { "path": "packages/execution" },
+    { "path": "packages/figma" },
+    { "path": "packages/notifications" },
+    { "path": "packages/orchestrator" },
+    { "path": "packages/dashboard" },
+    { "path": "packages/cli" }
+  ]
+}

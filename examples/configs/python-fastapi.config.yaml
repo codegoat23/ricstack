@@ -1,0 +1,30 @@
+version: 1
+project:
+  name: my-python-api
+  description: Python backend API service
+  instructionsFile: .ricstack/instructions.md
+  stack:
+    languages: [python]
+    frameworks: [fastapi]
+git:
+  baseBranch: main
+  branchPrefix: ricstack/
+  mergeMethod: squash
+workflow:
+  concurrency: 2
+  maxRounds: 3
+  autoMergeApproved: false
+checks:
+  gate:
+    - name: ruff
+      command: ruff check .
+    - name: mypy
+      command: mypy src
+    - name: pytest
+      command: pytest -q
+protectedPaths:
+  - .ricstack/config.yaml
+  - .ricstack/instructions.md
+  - pyproject.toml
+escalation:
+  alwaysEscalatePaths: ["alembic/versions/**", "src/auth/**"]

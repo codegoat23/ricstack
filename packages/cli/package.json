@@ -1,0 +1,32 @@
+{
+  "name": "@ricstack/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "ricstack": "./dist/bin.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --noEmit"
+  },
+  "dependencies": {
+    "@ricstack/core": "0.1.0",
+    "@ricstack/dashboard": "0.1.0",
+    "@ricstack/execution": "0.1.0",
+    "@ricstack/figma": "0.1.0",
+    "@ricstack/github": "0.1.0",
+    "@ricstack/notifications": "0.1.0",
+    "@ricstack/orchestrator": "0.1.0",
+    "@ricstack/persistence": "0.1.0",
+    "@ricstack/providers": "0.1.0",
+    "@ricstack/runtimes": "0.1.0"
+  }
+}
