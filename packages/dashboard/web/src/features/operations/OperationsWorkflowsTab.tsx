@@ -10,7 +10,13 @@ import {
 import { motion, useReducedMotion } from 'motion/react';
 import { AgentOrb, stageToOrbState, useRotatingStatus } from '@/components/space-ui/agent-orb';
 import { ChecksTerminalTab } from '@/features/workbench/ChecksTerminalTab';
-import { ACTIVE_STAGES, type JobDetailResponse, type JobStage } from '@/lib/types';
+import { humanizeWorkflowEvent, humanStageName } from '@/lib/humanize';
+import {
+  ACTIVE_STAGES,
+  type JobDetailResponse,
+  type JobStage,
+  type SystemModelsResponse,
+} from '@/lib/types';
 import { cn, formatRelativeTime } from '@/lib/utils';
 import { Shimmer, StreamText, Swap } from './ops-motion';
 import { ModeChip, OpsPanel } from './ops-ui';
@@ -75,18 +81,25 @@ function StepNode({
 
 export function OperationsWorkflowsTab({
   detail,
+  modelsCatalog,
   compact = false,
   onViewAll,
 }: {
   detail: JobDetailResponse;
+  modelsCatalog?: SystemModelsResponse | null;
   compact?: boolean;
   onViewAll?: () => void;
 }) {
   const reduce = useReducedMotion();
-  const events = React.useMemo(
-    () => (compact ? detail.events.slice(-6) : detail.events),
-    [compact, detail.events],
-  );
+  const [logMode, setLogMode] = React.useState<'human' | 'technical'>('human');
+  const events = React.useMemo(() => {
+    const filtered =
+      logMode === 'human'
+        ? detail.events.filter((ev) => !humanizeWorkflowEvent(ev, modelsCatalog).isInternalPlumbing)
+        : detail.events;
+    const base = filtered.length > 0 ? filtered : detail.events;
+    return compact ? base.slice(-6) : base;
+  }, [compact, detail.events, logMode, modelsCatalog]);
   const [nonce, setNonce] = React.useState(0);
   const [shown, setShown] = React.useState(events.length);
 
@@ -117,12 +130,48 @@ export function OperationsWorkflowsTab({
   return (
     <div className="space-y-6">
       <OpsPanel
-        title={compact ? 'Latest workflows' : 'Workflow execution trace'}
-        subtitle={`${detail.job.id} · ${detail.events.length} lifecycle event${detail.events.length === 1 ? '' : 's'} across round ${detail.job.round}/${detail.job.roundLimit}`}
+        title={compact ? 'Latest progress' : 'Project progress timeline'}
+        subtitle={
+          logMode === 'human'
+            ? `${detail.job.issueTitle} · ${humanStageName(detail.job.stage)}`
+            : `${detail.job.id} · ${detail.events.length} lifecycle event${detail.events.length === 1 ? '' : 's'} across round ${detail.job.round}/${detail.job.roundLimit}`
+        }
         actions={
           <div className="flex items-center gap-2">
+            <div className="inline-flex rounded-full border border-border bg-surface p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setLogMode('human')}
+                className={cn(
+                  'rounded-full px-2.5 py-0.5 font-medium transition-colors cursor-pointer',
+                  logMode === 'human'
+                    ? 'bg-foreground text-background'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                Plain English
+              </button>
+              <button
+                type="button"
+                onClick={() => setLogMode('technical')}
+                className={cn(
+                  'rounded-full px-2.5 py-0.5 font-medium transition-colors cursor-pointer',
+                  logMode === 'technical'
+                    ? 'bg-foreground text-background'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                Technical
+              </button>
+            </div>
             <ModeChip
-              label={detail.job.stage}
+              label={
+                logMode === 'human'
+                  ? ACTIVE_STAGES.has(detail.job.stage)
+                    ? activeStepPhrase
+                    : humanStageName(detail.job.stage)
+                  : detail.job.stage
+              }
               tone={
                 detail.job.stage === 'merged'
                   ? 'positive'
@@ -166,6 +215,7 @@ export function OperationsWorkflowsTab({
             {events.map((ev, idx) => {
               const last = idx === events.length - 1;
               const isError = ev.type === 'stage_error';
+              const humanized = humanizeWorkflowEvent(ev, modelsCatalog);
               const isLiveStep =
                 settled && last && !isError && ACTIVE_STAGES.has(detail.job.stage);
               const state: 'queued' | 'running' | 'done' =
@@ -174,13 +224,10 @@ export function OperationsWorkflowsTab({
                   : (shown === idx && !settled) || isLiveStep
                     ? 'running'
                     : 'done';
-              const activeStepPhrase = useRotatingStatus(
-    detail.job.stage,
-    ACTIVE_STAGES.has(detail.job.stage),
-    2400,
-  );
-
-  return (
+              const displayTitle =
+                logMode === 'human' ? humanized.title : ev.stage.replace(/_/g, ' ');
+              const displayBody = logMode === 'human' ? humanized.description : ev.message;
+              return (
                 <li
                   key={ev.id}
                   className={cn(
@@ -192,24 +239,26 @@ export function OperationsWorkflowsTab({
                   <StepNode state={state} stage={ev.stage} isError={isError} last={last} />
                   <div className="min-w-0 flex-1 pt-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-semibold capitalize text-foreground">
-                        {ev.stage.replace(/_/g, ' ')}
+                      <span className="text-xs font-semibold text-foreground">
+                        {displayTitle}
                       </span>
-                      <span className="font-mono text-[10px] text-muted-foreground">
-                        round {ev.round} · {ev.type}
-                      </span>
+                      {logMode === 'technical' && (
+                        <span className="font-mono text-[10px] text-muted-foreground">
+                          round {ev.round} · {ev.type}
+                        </span>
+                      )}
                     </div>
                     <p className="mt-0.5 text-xs text-muted-foreground">
                       {state === 'queued' ? (
-                        'Waiting'
+                        'Up next'
                       ) : state === 'running' ? (
                         <Swap id={activeStepPhrase}>
                           <Shimmer active>{activeStepPhrase}</Shimmer>
                         </Swap>
                       ) : nonce > 0 ? (
-                        <StreamText text={ev.message} />
+                        <StreamText text={displayBody} />
                       ) : (
-                        ev.message
+                        displayBody
                       )}
                     </p>
                   </div>
@@ -219,7 +268,7 @@ export function OperationsWorkflowsTab({
                         ? formatRelativeTime(ev.createdAt)
                         : state === 'running'
                           ? activeStepPhrase
-                          : 'Queued'}
+                          : 'Up next'}
                     </Swap>
                   </span>
                 </li>

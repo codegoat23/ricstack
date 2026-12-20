@@ -554,6 +554,21 @@ export interface SystemModelsResponse {
   roleOverrides: Record<string, { runtime: string; model: string }>;
 }
 
+export interface GhostSuggestedAction {
+  type: 'none' | 'create_feature' | 'retry_stage' | 'request_changes';
+  label?: string;
+  title?: string;
+  idea?: string;
+  feedback?: string;
+}
+
+export interface GhostChatResponse {
+  reply: string;
+  suggestedAction?: GhostSuggestedAction;
+  modelLabel: string;
+  durationMs: number;
+}
+
 export const ACTIVE_STAGES = new Set<JobStage>([
   'intake',
   'design_inspect',

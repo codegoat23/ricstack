@@ -29,6 +29,7 @@ import type { OrchestratorEventBus, RicStackOrchestrator } from '@ricstack/orche
 import type { ArtifactStore, PersistenceStore } from '@ricstack/persistence';
 import { SystemModelDiscovery } from '@ricstack/runtimes';
 import { FigmaWatcherService } from './figma-watcher.js';
+import { runGhostChatTurn, type GhostChatHistoryTurn } from './ghost-chat.js';
 import {
   GitHubDeviceFlowManager,
   listGitHubPortfolioRepos,
@@ -82,6 +83,7 @@ export interface DashboardServerOptions {
   switchWorkspace?: (repoRoot: string) => Promise<ActiveWorkspaceBundle>;
   configurePortfolioRepo?: (input: ConfigurePortfolioRepoInput) => Promise<ActiveWorkspaceBundle>;
   discoverModels?: (options?: { forceRefresh?: boolean }) => Promise<SystemModelCatalog>;
+  ghostChatRunner?: import('@ricstack/runtimes').CliCommandRunner;
   eventBus?: OrchestratorEventBus;
   orchestrator?: RicStackOrchestrator;
   rebuildOrchestrator?: () => Promise<RicStackOrchestrator | undefined>;
@@ -506,6 +508,63 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
         });
       } catch (err) {
         sendJson(res, 500, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/ghost/chat') {
+      try {
+        const body = await readJsonBody(req);
+        const message = typeof body.message === 'string' ? body.message.trim() : '';
+        if (!message) {
+          sendJson(res, 400, { error: 'message is required.' });
+          return;
+        }
+        const history: GhostChatHistoryTurn[] = Array.isArray(body.history)
+          ? (body.history as Array<{ role?: string; text?: string }>)
+              .filter(
+                (h) =>
+                  (h.role === 'user' || h.role === 'assistant') &&
+                  typeof h.text === 'string' &&
+                  h.text.trim().length > 0,
+              )
+              .map((h) => ({ role: h.role as 'user' | 'assistant', text: h.text!.trim() }))
+          : [];
+        const attachmentContext =
+          typeof body.attachmentContext === 'string' ? body.attachmentContext : undefined;
+        const jobId = typeof body.jobId === 'string' && body.jobId.trim() ? body.jobId.trim() : null;
+
+        let jobContext = null;
+        if (jobId) {
+          const job = await activeStore.getJob(jobId);
+          if (job) {
+            const events = await activeStore.listEvents(job.id, 30);
+            const artifactNames = activeArtifacts.listArtifacts(job.id);
+            const structured = buildStructuredArtifacts(activeArtifacts, job.id, artifactNames);
+            jobContext = { job, events, structured };
+          }
+        }
+
+        const catalog = options.discoverModels
+          ? await options.discoverModels({ forceRefresh: false })
+          : await modelDiscovery.discover({ vault, fetchImpl });
+
+        const result = await runGhostChatTurn({
+          message,
+          history,
+          attachmentContext,
+          projectName: activeProjectName,
+          repoRoot: activeRepoRoot,
+          config: readCurrentConfig(),
+          jobContext,
+          catalog,
+          vault,
+          fetchImpl,
+          runner: options.ghostChatRunner,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
       }
       return;
     }

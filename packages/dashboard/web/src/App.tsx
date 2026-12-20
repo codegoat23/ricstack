@@ -20,6 +20,7 @@ import { NotificationsDrawer } from '@/features/workbench/NotificationsDrawer';
 import { OrchestratorChatFloat } from '@/features/workbench/OrchestratorChatFloat';
 import { TopBar } from '@/features/workbench/TopBar';
 import { api } from '@/lib/api';
+import { humanErrorSummary, humanStageName } from '@/lib/humanize';
 import { notify } from '@/lib/toast';
 import {
   ACTIVE_STAGES,
@@ -384,7 +385,7 @@ export function App() {
       setActionBusy(true);
       try {
         const res = await api.retryJob(jobId);
-        notify.info('Retrying stage', `Resuming ${res.job.id} at stage "${res.job.stage}".`);
+        notify.info('Retrying step', `Resuming ${humanStageName(res.job.stage).toLowerCase()}...`);
         await refreshList();
         await refreshDetail(jobId);
       } catch (err) {
@@ -394,6 +395,22 @@ export function App() {
       }
     },
     [refreshList, refreshDetail],
+  );
+
+  const handleQuickSubmitFeature = React.useCallback(
+    async (payload: { title: string; idea: string }) => {
+      const res = await api.submitIdea({
+        title: payload.title,
+        idea: payload.idea,
+        figmaUrl: configData?.config.figma.designUrl || undefined,
+        repoMode: 'existing',
+      });
+      setSelectedId(res.job.id);
+      setViewMode('workbench');
+      notify.success('Feature started', `"${res.job.issueTitle}" is now underway.`);
+      await refreshList();
+    },
+    [configData?.config.figma.designUrl, refreshList],
   );
 
   const overviewStats = React.useMemo(() => {
@@ -522,27 +539,43 @@ export function App() {
                       />
                     </div>
 
-                    {detail.job.errorMessage && overview?.interactiveEnabled && (
-                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs">
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="font-semibold text-rose-500 dark:text-rose-300">
-                            Stage "{detail.job.stage}" paused with an error
+                    {detail.job.errorMessage && overview?.interactiveEnabled && (() => {
+                      const errInfo = humanErrorSummary(detail.job.errorMessage);
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="font-semibold text-rose-500 dark:text-rose-300">
+                              {humanStageName(detail.job.stage)} paused
+                            </div>
+                            <div className="text-foreground/90">{errInfo.headline}</div>
+                            {errInfo.suggestion && (
+                              <div className="text-[11px] text-muted-foreground">
+                                {errInfo.suggestion}
+                              </div>
+                            )}
+                            <details className="pt-0.5">
+                              <summary className="cursor-pointer text-[10px] text-muted-foreground hover:text-foreground">
+                                Technical detail
+                              </summary>
+                              <div className="mt-1 break-words font-mono text-[10px] text-muted-foreground">
+                                {detail.job.errorMessage}
+                              </div>
+                            </details>
                           </div>
-                          <div className="break-words font-mono text-[11px] text-foreground/90">
-                            {detail.job.errorMessage}
-                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={actionBusy}
+                            onClick={() => void handleRetryJob(detail.job.id)}
+                          >
+                            <RotateCw
+                              className={actionBusy ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'}
+                            />
+                            Retry
+                          </Button>
                         </div>
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={actionBusy}
-                          onClick={() => void handleRetryJob(detail.job.id)}
-                        >
-                          <RotateCw className={actionBusy ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'} />
-                          Retry Stage
-                        </Button>
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {(detail.job.stage === 'awaiting_approval' ||
                       detail.job.stage === 'needs_human') &&
@@ -563,6 +596,7 @@ export function App() {
 
                     <OperationsWorkflowsTab
                       detail={detail}
+                      modelsCatalog={modelsCatalog}
                       compact
                       onViewAll={() => setActiveTab('workflows')}
                     />
@@ -570,7 +604,9 @@ export function App() {
                 )}
 
                 {/* 2. WORKFLOWS */}
-                {activeTab === 'workflows' && <OperationsWorkflowsTab detail={detail} />}
+                {activeTab === 'workflows' && (
+                  <OperationsWorkflowsTab detail={detail} modelsCatalog={modelsCatalog} />
+                )}
 
                 {/* 3. PLAN & DESIGN */}
                 {activeTab === 'plan' && (
@@ -741,6 +777,8 @@ export function App() {
         actionBusy={actionBusy}
         onDecision={handleApprovalDecision}
         onOpenSubmit={() => setSubmitOpen(true)}
+        onQuickSubmitFeature={handleQuickSubmitFeature}
+        onRetryJob={handleRetryJob}
         figmaProposals={pendingFigmaProposals}
         onApproveFigmaProposal={handleApproveFigmaProposal}
         onDismissFigmaProposal={handleDismissFigmaProposal}

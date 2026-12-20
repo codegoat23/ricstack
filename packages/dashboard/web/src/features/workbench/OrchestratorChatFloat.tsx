@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { BotAvatar } from 'bot-avatars';
-import { Figma, GitPullRequest, Layers, Plus, Terminal, X } from '@/components/icons';
+import { Figma, GitPullRequest, Layers, Plus, RotateCw, Terminal, X } from '@/components/icons';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   ConfirmationAction,
@@ -30,13 +30,17 @@ import {
   useRotatingStatus,
 } from '@/components/space-ui/agent-orb';
 import { Swap } from '@/features/operations/ops-motion';
+import { api } from '@/lib/api';
+import { humanErrorSummary, humanStageName } from '@/lib/humanize';
+import { notify } from '@/lib/toast';
 import {
   ACTIVE_STAGES,
   WAITING_STAGES,
   type FigmaChangeProposal,
+  type GhostSuggestedAction,
   type JobDetailResponse,
 } from '@/lib/types';
-import { cn, formatCurrency } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 
 export interface OrchestratorChatFloatProps {
   detail: JobDetailResponse | null;
@@ -46,6 +50,8 @@ export interface OrchestratorChatFloatProps {
   actionBusy: boolean;
   onDecision: (decision: 'approve' | 'changes' | 'reject', comment: string) => Promise<void>;
   onOpenSubmit: () => void;
+  onQuickSubmitFeature?: (payload: { title: string; idea: string }) => Promise<void>;
+  onRetryJob?: (jobId: string) => Promise<void>;
   figmaProposals?: FigmaChangeProposal[];
   onApproveFigmaProposal?: (proposalId: string) => Promise<void>;
   onDismissFigmaProposal?: (proposalId: string) => Promise<void>;
@@ -78,10 +84,8 @@ function isReadableTextFile(file: File): boolean {
   return /\.(md|txt|json|ya?ml|ts|tsx|js|jsx|css|html|py|sql|log|diff|patch)$/i.test(file.name);
 }
 
-async function formatFeedbackPayload(draft: ChatDraft): Promise<string> {
+async function formatAttachmentContext(draft: ChatDraft): Promise<string> {
   const parts: string[] = [];
-  if (draft.text.trim()) parts.push(draft.text.trim());
-
   for (const file of draft.files) {
     const label = file.webkitRelativePath || file.name;
     if (isReadableTextFile(file)) {
@@ -95,127 +99,52 @@ async function formatFeedbackPayload(draft: ChatDraft): Promise<string> {
       parts.push(`[Attached file: ${label} (${formatBytes(file.size)})]`);
     }
   }
-
   return parts.join('\n\n');
 }
 
-function buildDeterministicGhostReply(
-  query: string,
-  files: File[],
-  detail: JobDetailResponse | null,
-  interactiveEnabled: boolean,
-): string {
-  const q = query.toLowerCase();
-  const attachmentNote =
-    files.length > 0
-      ? `\n\nAttached (${files.length}): ${files.map((f) => `${f.name} (${formatBytes(f.size)})`).join(', ')}.`
-      : '';
-
-  if (!detail) {
-    return `No active factory job is selected yet. Open the Queue drawer on the top right or click "New Idea" to start a build.${attachmentNote}`;
+function loadStoredTurns(storageKey: string): LocalTurn[] {
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Array<{
+      id: string;
+      authorId: string;
+      text?: string;
+      createdAt: string;
+      status?: ChatMessage['status'];
+    }>;
+    return Array.isArray(parsed)
+      ? parsed.map((t) => ({
+          id: t.id,
+          authorId: t.authorId,
+          text: t.text,
+          createdAt: t.createdAt,
+          status: t.status,
+        }))
+      : [];
+  } catch {
+    return [];
   }
+}
 
-  const { job, usage, structured, reviews } = detail;
-
-  if (q.includes('help') || q.includes('command')) {
-    return (
-      `I can report real telemetry for ${job.id}. Try asking about:\n` +
-      `• status — current stage, round, and checkpoint\n` +
-      `• checks — latest deterministic gate & test results\n` +
-      `• reviews — reviewer verdicts & findings\n` +
-      `• spec / arch / figma — plan & design summary\n` +
-      `• pr / branch — repository and pull request details\n` +
-      `• cost — cumulative model usage & spend` +
-      (interactiveEnabled
-        ? '\n\nWhen a job pauses at a human checkpoint, messages here submit directly to Builder as feedback.'
-        : '\n\nDashboard is currently in read-only mode (set GITHUB_TOKEN to enable live checkpoint mutations).') +
-      attachmentNote
-    );
+function saveStoredTurns(storageKey: string, turns: LocalTurn[]): void {
+  try {
+    const serializable = turns.slice(-40).map((t) => ({
+      id: t.id,
+      authorId: t.authorId,
+      text: t.text,
+      createdAt:
+        typeof t.createdAt === 'string'
+          ? t.createdAt
+          : t.createdAt instanceof Date
+            ? t.createdAt.toISOString()
+            : new Date(t.createdAt).toISOString(),
+      status: t.status === 'sending' ? 'sent' : t.status,
+    }));
+    window.localStorage.setItem(storageKey, JSON.stringify(serializable));
+  } catch {
+    // ignore storage errors
   }
-
-  if (q.includes('cost') || q.includes('spend') || q.includes('token') || q.includes('usage')) {
-    const totalIn = usage.reduce((sum, u) => sum + u.inputTokens, 0);
-    const totalOut = usage.reduce((sum, u) => sum + u.outputTokens, 0);
-    return (
-      `Job ${job.id} has spent ${formatCurrency(job.costUsd)} across ${usage.length} agent run(s) ` +
-      `(${totalIn.toLocaleString()} input / ${totalOut.toLocaleString()} output tokens).${attachmentNote}`
-    );
-  }
-
-  if (q.includes('check') || q.includes('gate') || q.includes('test')) {
-    const rounds = Object.keys(structured.gateResultsByRound).sort((a, b) => Number(b) - Number(a));
-    const latestKey = rounds[0];
-    const latest = latestKey ? structured.gateResultsByRound[latestKey] : null;
-    if (!latest) {
-      return `No deterministic gate checks have been recorded yet for ${job.id} (current stage: ${job.stage}).${attachmentNote}`;
-    }
-    const passed = latest.steps.filter((s) => s.passed).length;
-    const violations =
-      latest.protectedViolations.length > 0
-        ? ` Protected path violations: ${latest.protectedViolations.join(', ')}.`
-        : ' Protected paths clean.';
-    return `Round ${latestKey} Gate: ${latest.verdict} (${passed}/${latest.steps.length} steps passed on ${latest.commitSha.slice(0, 7)}).${violations}${attachmentNote}`;
-  }
-
-  if (q.includes('review') || q.includes('finding')) {
-    const entries = Object.entries(job.reviews);
-    if (entries.length === 0 && reviews.length === 0) {
-      return `No reviewer verdicts recorded yet for ${job.id}.${attachmentNote}`;
-    }
-    const summary = entries.map(([lens, v]) => `${lens}: ${v}`).join(' · ');
-    return `Current reviewer matrix for ${job.id}: ${summary} (${reviews.length} total review record(s)).${attachmentNote}`;
-  }
-
-  if (q.includes('pr') || q.includes('branch') || q.includes('repo') || q.includes('git')) {
-    const prText = job.prNumber
-      ? `PR #${job.prNumber}${job.prUrl ? ` (${job.prUrl})` : ''}`
-      : 'No PR opened yet';
-    return (
-      `Branch: ${job.branch}\n` +
-      `Target repo: ${job.targetRepo ?? 'workspace'} (${job.repoMode})\n` +
-      `Pull request: ${prText}${attachmentNote}`
-    );
-  }
-
-  if (
-    q.includes('spec') ||
-    q.includes('plan') ||
-    q.includes('arch') ||
-    q.includes('figma') ||
-    q.includes('design')
-  ) {
-    const lines: string[] = [];
-    if (structured.spec) {
-      lines.push(
-        `Spec: ${structured.spec.title} (${structured.spec.acceptanceCriteria.length} acceptance criteria)`,
-      );
-    }
-    if (structured.architecture) {
-      lines.push(
-        `Architecture: ${structured.architecture.modules.length} module(s), ${structured.architecture.risks.length} noted risk(s)`,
-      );
-    }
-    if (structured.designBrief) {
-      lines.push(
-        `Figma Design Brief: ${structured.designBrief.screens.length} screen(s), ${structured.designBrief.components.length} component(s)`,
-      );
-    }
-    if (lines.length === 0) {
-      return `Plan & design artifacts have not been generated yet for ${job.id}.${attachmentNote}`;
-    }
-    return `${lines.join('\n')}${attachmentNote}`;
-  }
-
-  const checkpointNote = job.pendingCheckpoint
-    ? ` Paused for "${job.pendingCheckpoint}" approval.`
-    : '';
-  const modeNote = !interactiveEnabled
-    ? '\n(Read-only mode — set GITHUB_TOKEN for live mutations, or ask "help" for commands.)'
-    : !WAITING_STAGES.has(job.stage)
-      ? `\n(Ask "checks", "reviews", "pr", "cost", or "help" anytime.)`
-      : '';
-
-  return `${job.id} is in stage "${job.stage}" (round ${job.round}/${job.roundLimit}, spend ${formatCurrency(job.costUsd)}).${checkpointNote}${modeNote}${attachmentNote}`;
 }
 
 function getApprovalMeta(detail: JobDetailResponse) {
@@ -276,6 +205,8 @@ export function OrchestratorChatFloat({
   actionBusy,
   onDecision,
   onOpenSubmit,
+  onQuickSubmitFeature,
+  onRetryJob,
   figmaProposals = [],
   onApproveFigmaProposal,
   onDismissFigmaProposal,
@@ -288,10 +219,6 @@ export function OrchestratorChatFloat({
   const jobKey = job?.id ?? 'no-job';
   const isWaiting = Boolean(job && WAITING_STAGES.has(job.stage));
   const isRunning = Boolean(job && ACTIVE_STAGES.has(job.stage));
-  const canSendFeedback =
-    Boolean(job) &&
-    interactiveEnabled &&
-    (job!.stage === 'needs_human' || job!.stage === 'awaiting_approval');
 
   const checkpointKey = job
     ? `${job.id}:${job.round}:${job.pendingCheckpoint ?? job.stage}`
@@ -300,7 +227,13 @@ export function OrchestratorChatFloat({
   const botState: 'default' | 'working' | 'sleeping' =
     isRunning || activeCount > 0 ? 'working' : 'default';
 
-  const [localTurnsByJob, setLocalTurnsByJob] = React.useState<Record<string, LocalTurn[]>>({});
+  const [localTurnsByJob, setLocalTurnsByJob] = React.useState<Record<string, LocalTurn[]>>(() => ({
+    [jobKey]: loadStoredTurns(`ricstack:ghost-chat:${jobKey}`),
+  }));
+  const [pendingActionByJob, setPendingActionByJob] = React.useState<
+    Record<string, GhostSuggestedAction | null>
+  >({});
+  const [suggestedBusy, setSuggestedBusy] = React.useState(false);
   const [resolutionByJob, setResolutionByJob] = React.useState<Record<string, ApprovalResolution>>(
     {},
   );
@@ -318,6 +251,11 @@ export function OrchestratorChatFloat({
 
   React.useEffect(() => {
     setReactionsByMsg(loadStoredReactions(`ricstack:ghost-reactions:${jobKey}`));
+    setLocalTurnsByJob((prev) =>
+      prev[jobKey] !== undefined
+        ? prev
+        : { ...prev, [jobKey]: loadStoredTurns(`ricstack:ghost-chat:${jobKey}`) },
+    );
   }, [jobKey]);
 
   React.useEffect(() => {
@@ -369,21 +307,22 @@ export function OrchestratorChatFloat({
         status: 'read',
       });
 
-      // Only show a single clean status reply when NOT awaiting approval (when awaiting approval,
-      // underground steps stay hidden and the shadcn Confirmation card handles the decision!)
+      // Show a warm human summary when NOT awaiting approval (when awaiting approval,
+      // underground steps stay hidden and the Confirmation card handles the decision!)
       if (!isWaiting) {
         const latestEvent = detail.events[detail.events.length - 1];
+        const errInfo = job.errorMessage ? humanErrorSummary(job.errorMessage) : null;
         base.push({
           id: `job-summary-${job.id}-${job.stage}-${job.round}`,
           authorId: 'ghost',
           text:
             job.stage === 'merged'
-              ? `Delivered ${job.issueTitle}${job.prNumber ? ` via PR #${job.prNumber}` : ''}.`
+              ? `All done! "${job.issueTitle}" has been shipped${job.prNumber ? ` (PR #${job.prNumber})` : ''}. Ask me anything or tell me what we should build next.`
               : job.stage === 'rejected'
-                ? `Stopped ${job.id}.${job.errorMessage ? ` ${job.errorMessage}` : ''}`
-                : latestEvent
-                  ? `Working in the background (${job.stage}, round ${job.round}/${job.roundLimit}).`
-                  : `Pipeline is running in stage "${job.stage}".`,
+                ? `I stopped work on "${job.issueTitle}".${errInfo ? ` ${errInfo.headline}` : ''} Let me know if you want to try a different direction.`
+                : errInfo
+                  ? `Paused during ${humanStageName(job.stage)} — ${errInfo.headline}${errInfo.suggestion ? ` ${errInfo.suggestion}` : ''}`
+                  : `I'm currently handling ${humanStageName(job.stage).toLowerCase()} for "${job.issueTitle}". Chat with me anytime if you have questions or want to brainstorm the next feature!`,
           createdAt: latestEvent?.createdAt ?? job.updatedAt,
         });
       }
@@ -404,7 +343,7 @@ export function OrchestratorChatFloat({
       base.push({
         id: 'ghost-welcome',
         authorId: 'ghost',
-        text: 'Ready to coordinate autonomous builds. Select a job from the Queue drawer or submit a New Idea to get started.',
+        text: "Hey! I'm Ghost. Tell me what feature you'd like to build, ask questions about your project, or pick a task from the queue — I'm here to chat and help ship.",
         createdAt: new Date(),
       });
     }
@@ -455,18 +394,20 @@ export function OrchestratorChatFloat({
   );
 
   const appendTurn = React.useCallback((key: string, turn: LocalTurn) => {
-    setLocalTurnsByJob((prev) => ({
-      ...prev,
-      [key]: [...(prev[key] ?? []), turn],
-    }));
+    setLocalTurnsByJob((prev) => {
+      const nextList = [...(prev[key] ?? []), turn];
+      saveStoredTurns(`ricstack:ghost-chat:${key}`, nextList);
+      return { ...prev, [key]: nextList };
+    });
   }, []);
 
   const updateTurnStatus = React.useCallback(
     (key: string, msgId: string, status: ChatMessage['status']) => {
-      setLocalTurnsByJob((prev) => ({
-        ...prev,
-        [key]: (prev[key] ?? []).map((t) => (t.id === msgId ? { ...t, status } : t)),
-      }));
+      setLocalTurnsByJob((prev) => {
+        const nextList = (prev[key] ?? []).map((t) => (t.id === msgId ? { ...t, status } : t));
+        saveStoredTurns(`ricstack:ghost-chat:${key}`, nextList);
+        return { ...prev, [key]: nextList };
+      });
     },
     [],
   );
@@ -485,40 +426,57 @@ export function OrchestratorChatFloat({
     });
   }, []);
 
-  const submitLiveFeedback = React.useCallback(
-    async (key: string, msgId: string, draft: ChatDraft) => {
+  const sendGhostConversationTurn = React.useCallback(
+    async (key: string, msgId: string, draft: ChatDraft, priorMessages: ChatMessage[]) => {
       setGhostTyping(true);
       try {
-        const payload = await formatFeedbackPayload(draft);
-        await onDecision('changes', payload || 'Requested changes via Ghost chat');
-        updateTurnStatus(key, msgId, 'sent');
-      } catch {
+        const attachmentContext = await formatAttachmentContext(draft);
+        const history = priorMessages
+          .filter((m) => typeof m.text === 'string' && m.text.trim().length > 0)
+          .slice(-10)
+          .map((m) => ({
+            role: (m.authorId === 'me' ? 'user' : 'assistant') as 'user' | 'assistant',
+            text: m.text!.trim(),
+          }));
+
+        const res = await api.chatWithGhost({
+          message: draft.text.trim() || 'I attached a file for you to look at.',
+          history,
+          jobId: job?.id ?? null,
+          ...(attachmentContext ? { attachmentContext } : {}),
+        });
+
+        updateTurnStatus(key, msgId, 'read');
+        appendTurn(key, {
+          id: `local-ghost-${Date.now()}-${++localCounterRef.current}`,
+          authorId: 'ghost',
+          text: res.reply,
+          createdAt: new Date(),
+        });
+        setPendingActionByJob((prev) => ({
+          ...prev,
+          [key]: res.suggestedAction && res.suggestedAction.type !== 'none' ? res.suggestedAction : null,
+        }));
+      } catch (err) {
         updateTurnStatus(key, msgId, 'failed');
+        appendTurn(key, {
+          id: `local-ghost-err-${Date.now()}-${++localCounterRef.current}`,
+          authorId: 'ghost',
+          text: `Sorry, I couldn't get a reply through right now (${(err as Error).message}). Try sending that again!`,
+          createdAt: new Date(),
+        });
       } finally {
         setGhostTyping(false);
       }
     },
-    [onDecision, updateTurnStatus],
+    [appendTurn, job?.id, updateTurnStatus],
   );
 
   const handleSend = React.useCallback(
     async (draft: ChatDraft) => {
       const msgId = `local-me-${Date.now()}-${++localCounterRef.current}`;
       const attachments = createAttachments(draft.files);
-
-      if (canSendFeedback) {
-        appendTurn(jobKey, {
-          id: msgId,
-          authorId: 'me',
-          text: draft.text || undefined,
-          attachments: attachments.length > 0 ? attachments : undefined,
-          createdAt: new Date(),
-          status: 'sending',
-          retryDraft: draft,
-        });
-        await submitLiveFeedback(jobKey, msgId, draft);
-        return;
-      }
+      const snapshotHistory = [...messages];
 
       appendTurn(jobKey, {
         id: msgId,
@@ -526,39 +484,13 @@ export function OrchestratorChatFloat({
         text: draft.text || undefined,
         attachments: attachments.length > 0 ? attachments : undefined,
         createdAt: new Date(),
-        status: 'delivered',
+        status: 'sending',
+        retryDraft: draft,
       });
 
-      setGhostTyping(true);
-      window.setTimeout(
-        () => {
-          const replyText = buildDeterministicGhostReply(
-            draft.text,
-            draft.files,
-            detail,
-            interactiveEnabled,
-          );
-          appendTurn(jobKey, {
-            id: `local-ghost-${Date.now()}-${++localCounterRef.current}`,
-            authorId: 'ghost',
-            text: replyText,
-            createdAt: new Date(),
-          });
-          setGhostTyping(false);
-        },
-        reduced ? 0 : 280,
-      );
+      await sendGhostConversationTurn(jobKey, msgId, draft, snapshotHistory);
     },
-    [
-      appendTurn,
-      canSendFeedback,
-      createAttachments,
-      detail,
-      interactiveEnabled,
-      jobKey,
-      reduced,
-      submitLiveFeedback,
-    ],
+    [appendTurn, createAttachments, jobKey, messages, sendGhostConversationTurn],
   );
 
   const handleRetry = React.useCallback(
@@ -567,10 +499,71 @@ export function OrchestratorChatFloat({
       const failed = turns.find((t) => t.id === messageId);
       if (!failed?.retryDraft) return;
       updateTurnStatus(jobKey, messageId, 'sending');
-      void submitLiveFeedback(jobKey, messageId, failed.retryDraft);
+      void sendGhostConversationTurn(jobKey, messageId, failed.retryDraft, messages);
     },
-    [jobKey, localTurnsByJob, submitLiveFeedback, updateTurnStatus],
+    [jobKey, localTurnsByJob, messages, sendGhostConversationTurn, updateTurnStatus],
   );
+
+  const activeSuggestedAction = pendingActionByJob[jobKey] ?? null;
+
+  const handleRunSuggestedAction = React.useCallback(async () => {
+    if (!activeSuggestedAction) return;
+    setSuggestedBusy(true);
+    try {
+      if (activeSuggestedAction.type === 'create_feature') {
+        if (onQuickSubmitFeature && activeSuggestedAction.title && activeSuggestedAction.idea) {
+          await onQuickSubmitFeature({
+            title: activeSuggestedAction.title,
+            idea: activeSuggestedAction.idea,
+          });
+          setPendingActionByJob((prev) => ({ ...prev, [jobKey]: null }));
+          appendTurn(jobKey, {
+            id: `local-ghost-act-${Date.now()}-${++localCounterRef.current}`,
+            authorId: 'ghost',
+            text: `On it! I've kicked off "${activeSuggestedAction.title}" — you can watch the team work on it right behind this window.`,
+            createdAt: new Date(),
+          });
+        } else {
+          onOpenSubmit();
+          setPendingActionByJob((prev) => ({ ...prev, [jobKey]: null }));
+        }
+      } else if (activeSuggestedAction.type === 'retry_stage' && job && onRetryJob) {
+        await onRetryJob(job.id);
+        setPendingActionByJob((prev) => ({ ...prev, [jobKey]: null }));
+        appendTurn(jobKey, {
+          id: `local-ghost-act-${Date.now()}-${++localCounterRef.current}`,
+          authorId: 'ghost',
+          text: `Retrying ${humanStageName(job.stage).toLowerCase()} now!`,
+          createdAt: new Date(),
+        });
+      } else if (activeSuggestedAction.type === 'request_changes' && job) {
+        await onDecision(
+          'changes',
+          activeSuggestedAction.feedback || 'Requested changes via Ghost chat',
+        );
+        setPendingActionByJob((prev) => ({ ...prev, [jobKey]: null }));
+        appendTurn(jobKey, {
+          id: `local-ghost-act-${Date.now()}-${++localCounterRef.current}`,
+          authorId: 'ghost',
+          text: 'Got it — I sent your revision notes over to the Builder and started a fresh pass.',
+          createdAt: new Date(),
+        });
+      }
+    } catch (err) {
+      notify.error('Action failed', (err as Error).message);
+    } finally {
+      setSuggestedBusy(false);
+    }
+  }, [
+    activeSuggestedAction,
+    appendTurn,
+    job,
+    jobKey,
+    onDecision,
+    onOpenSubmit,
+    onQuickSubmitFeature,
+    onRetryJob,
+  ]);
 
   const approvalMeta = React.useMemo(
     () => (detail ? getApprovalMeta(detail) : null),
@@ -719,6 +712,23 @@ export function OrchestratorChatFloat({
                     <Badge variant="outline" className="font-mono text-[10px]">
                       read-only
                     </Badge>
+                  )}
+                  {(localTurnsByJob[jobKey]?.length ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLocalTurnsByJob((prev) => {
+                          saveStoredTurns(`ricstack:ghost-chat:${jobKey}`, []);
+                          return { ...prev, [jobKey]: [] };
+                        });
+                        setPendingActionByJob((prev) => ({ ...prev, [jobKey]: null }));
+                      }}
+                      title="Start fresh chat"
+                      className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
+                    >
+                      <RotateCw className="h-3 w-3" />
+                      Clear
+                    </button>
                   )}
                   <button
                     type="button"
@@ -876,14 +886,62 @@ export function OrchestratorChatFloat({
                       </div>
                       <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
                         {job
-                          ? `${job.issueTitle} · round ${job.round}/${job.roundLimit}`
-                          : 'Coordinating autonomous agents'}
+                          ? `${job.issueTitle} · ${humanStageName(job.stage)}`
+                          : 'Your project lead is ready to chat'}
                       </p>
                     </div>
                   </div>
                 </motion.div>
               )}
             </AnimatePresence>
+
+            {/* One-click Suggested Action Card from Ghost's latest reply */}
+            {activeSuggestedAction && activeSuggestedAction.type !== 'none' && (
+              <div className="shrink-0 border-b border-border bg-surface/80 px-4 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-strong bg-background/90 px-3 py-2 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-foreground">
+                      {activeSuggestedAction.title ??
+                        activeSuggestedAction.label ??
+                        'Ready when you are'}
+                    </div>
+                    {(activeSuggestedAction.idea || activeSuggestedAction.feedback) && (
+                      <p className="line-clamp-2 text-[11px] text-muted-foreground">
+                        {activeSuggestedAction.idea ?? activeSuggestedAction.feedback}
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={suggestedBusy}
+                      onClick={() =>
+                        setPendingActionByJob((prev) => ({ ...prev, [jobKey]: null }))
+                      }
+                    >
+                      Not now
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={suggestedBusy || actionBusy}
+                      onClick={() => void handleRunSuggestedAction()}
+                    >
+                      {suggestedBusy
+                        ? 'Starting...'
+                        : activeSuggestedAction.label ??
+                          (activeSuggestedAction.type === 'create_feature'
+                            ? 'Start Building'
+                            : activeSuggestedAction.type === 'retry_stage'
+                              ? 'Retry Now'
+                              : 'Send Revision')}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Arc UI ChatThread */}
             <div className="min-h-0 flex-1">
@@ -899,11 +957,7 @@ export function OrchestratorChatFloat({
                 onRetry={handleRetry}
                 allowAttachments
                 label="Ghost conversation"
-                placeholder={
-                  canSendFeedback
-                    ? 'Message Ghost or attach context for Builder...'
-                    : 'Ask Ghost (status, checks, reviews, pr, cost, help)...'
-                }
+                placeholder="Chat with Ghost — ask anything or describe a feature to build..."
               />
             </div>
             </motion.section>

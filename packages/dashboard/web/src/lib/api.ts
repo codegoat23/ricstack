@@ -6,6 +6,7 @@ import type {
   FigmaChangeProposal,
   FigmaWatchCheckResponse,
   FigmaWatchStatusResponse,
+  GhostChatResponse,
   GitHubDevicePollResponse,
   GitHubDeviceStartResponse,
   GitHubPortfolioReposResponse,
@@ -46,6 +47,17 @@ export const api = {
   getOverview: () => fetchJson<OverviewResponse>('/api/overview'),
   getModels: (refresh = false) =>
     fetchJson<SystemModelsResponse>(refresh ? '/api/models?refresh=1' : '/api/models'),
+  chatWithGhost: (payload: {
+    message: string;
+    history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+    jobId?: string | null;
+    attachmentContext?: string;
+  }) =>
+    fetchJson<GhostChatResponse>('/api/ghost/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   getWorkspaces: () => fetchJson<WorkspacesResponse>('/api/workspaces'),
   switchWorkspace: (repoRoot: string) =>
     fetchJson<WorkspacesResponse & { ok: true }>('/api/workspaces/switch', {

@@ -4,6 +4,12 @@ import { ChevronDown, ExternalLink, GitPullRequest, Play, Repeat, Stop } from '@
 import { motion, useReducedMotion } from 'motion/react';
 import { AgentAvatar, stageToAgentRole } from '@/components/space-ui/agent-avatar';
 import { AgentOrb, roleToOrbState, useRotatingStatus } from '@/components/space-ui/agent-orb';
+import {
+  humanizeAgentSummary,
+  humanModelName,
+  humanRoleName,
+  humanStageName,
+} from '@/lib/humanize';
 import { ACTIVE_STAGES, type JobDetailResponse, type SystemModelsResponse, type UsageItem } from '@/lib/types';
 import { cn, formatCurrency } from '@/lib/utils';
 import { Collapse, DrawCheck, heightSpring, Shimmer, StreamText, Swap } from './ops-motion';
@@ -141,6 +147,7 @@ interface LaneData {
   model: string | null;
   status: 'running' | 'passed' | 'changes' | 'failed' | 'idle';
   headline: string;
+  footerLabel: string;
   bullets: string[];
   findings: Array<{ location: string; issue: string }>;
 }
@@ -171,68 +178,46 @@ function buildLanes(detail: JobDetailResponse): LaneData[] {
   }
   baseOrder.push('approver');
 
-  const latestRound = String(job.round);
-
   return baseOrder.map((role) => {
     const runs = usage.filter((u) => u.role === role);
     const tokens = runs.reduce((s, u) => s + u.inputTokens + u.outputTokens, 0);
     const costUsd = runs.reduce((s, u) => s + u.costUsd, 0);
     const model = runs[runs.length - 1]?.model ?? null;
 
-    let status: LaneData['status'] = runs.length > 0 ? 'passed' : 'idle';
-    let headline = runs.length > 0 ? `${runs.length} run${runs.length === 1 ? '' : 's'} completed` : 'Standing by';
-    let bullets: string[] = [];
-    let findings: Array<{ location: string; issue: string }> = [];
+    const humanized = humanizeAgentSummary(role, detail);
+    const status: LaneData['status'] = activeRole === role ? 'running' : humanized.status;
 
-    if (role === 'intake' && structured.intake) {
-      headline = `${structured.intake.decision} · risk:${structured.intake.risk}`;
-      bullets = structured.intake.summary;
-      if (structured.intake.decision === 'REJECT') status = 'failed';
-      else if (structured.intake.decision === 'NEEDS-INFO') status = 'changes';
-    } else if (role === 'design-inspector' && structured.designBrief) {
-      headline = `${structured.designBrief.screens.length} screen(s) · ${structured.designBrief.components.length} component(s)`;
-      bullets = structured.designBrief.summary;
-    } else if (role === 'spec' && structured.spec) {
-      headline = `${structured.spec.acceptanceCriteria.length} acceptance criteria`;
-      bullets = structured.spec.summary;
-    } else if (role === 'architect' && structured.architecture) {
-      headline = `${structured.architecture.modules.length} modules · ${structured.architecture.risks.length} risk(s)`;
-      bullets = structured.architecture.summary;
-    } else if (role === 'builder' && structured.build) {
-      headline = `${structured.build.status} · ${structured.build.changes.length} file change(s)`;
-      bullets = structured.build.summary;
-      if (structured.build.status === 'BLOCKED') status = 'failed';
-    } else if (role.startsWith('reviewer-')) {
-      const lens = role.slice('reviewer-'.length);
-      const rev =
-        structured.reviewsByRound[latestRound]?.[lens] ??
-        Object.values(structured.reviewsByRound)
-          .reverse()
-          .find((m) => m[lens])?.[lens];
-      const verdict = rev?.verdict ?? job.reviews[lens];
-      if (verdict === 'PASS') {
-        status = 'passed';
-        headline = 'PASS · Approved';
-      } else if (verdict === 'CHANGES') {
-        status = 'changes';
-        headline = `CHANGES · ${rev?.findings.length ?? 0} finding(s)`;
-      }
-      if (rev) {
-        bullets = rev.summary;
-        findings = rev.findings.map((f) => ({ location: f.location, issue: f.issue }));
-      }
-    } else if (role === 'approver' && structured.decision) {
-      headline = `${structured.decision.decision} · ${structured.decision.acceptanceCriteriaChecks.length} AC verified`;
-      bullets = structured.decision.summary;
-      if (structured.decision.decision === 'ESCALATE') status = 'changes';
-    }
-
-    if (activeRole === role) {
-      status = 'running';
-    }
-
-    return { role, runs, tokens, costUsd, model, status, headline, bullets, findings };
+    return {
+      role,
+      runs,
+      tokens,
+      costUsd,
+      model,
+      status,
+      headline: humanized.headline,
+      footerLabel: humanized.footerLabel,
+      bullets: humanized.bullets,
+      findings: humanized.findings,
+    };
   });
+}
+
+function LiveStatusWord({
+  role,
+  active,
+  fallback,
+}: {
+  role: string;
+  active: boolean;
+  fallback: string;
+}) {
+  const phrase = useRotatingStatus(role, active, 2500);
+  if (!active) return <>{fallback}</>;
+  return (
+    <Swap id={phrase}>
+      <span>{phrase}</span>
+    </Swap>
+  );
 }
 
 function LiveRoleHeadline({
@@ -426,7 +411,7 @@ export function AgentOrchestratorPanel({
   return (
     <OpsPanel
       title="Agent orchestrator"
-      subtitle="Ghost plans by team, dispatches isolated agents, verifies deterministic checks, and merges results."
+      subtitle="Ghost coordinates your specialized engineering team from design & planning through coding, review, and delivery."
     >
       <div ref={rootRef} className="relative">
         {/* Orthogonal SVG connector trunk, shared row buses, colored stubs & edge port dots */}
@@ -585,10 +570,10 @@ export function AgentOrchestratorPanel({
               <ModeChip
                 label={
                   job.pendingCheckpoint
-                    ? `approve:${job.pendingCheckpoint}`
+                    ? 'Needs approval'
                     : isActive
                       ? liveStagePhrase
-                      : job.stage
+                      : humanStageName(job.stage)
                 }
                 tone={
                   job.stage === 'merged'
@@ -602,7 +587,8 @@ export function AgentOrchestratorPanel({
               />
             </p>
             <p className="truncate text-xs text-muted-foreground">
-              {job.issueTitle} · {job.id} · round {job.round}/{job.roundLimit}
+              {job.issueTitle} · {humanStageName(job.stage)}
+              {job.round > 0 ? ` · Pass ${job.round} of ${job.roundLimit}` : ''}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -706,19 +692,19 @@ export function AgentOrchestratorPanel({
                       borderless
                     />
                     <span className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground">
-                      {roleLabel(lane.role)}
+                      {humanRoleName(lane.role)}
                     </span>
                     <ModeChip
                       label={
                         isWorking
-                          ? 'Active'
+                          ? 'Live'
                           : lane.status === 'passed'
                             ? 'Done'
                             : lane.status === 'changes'
                               ? 'Review'
                               : lane.status === 'failed'
-                                ? 'Blocked'
-                                : 'Queued'
+                                ? 'Paused'
+                                : 'Up next'
                       }
                       tone={
                         lane.status === 'passed'
@@ -757,14 +743,12 @@ export function AgentOrchestratorPanel({
                           }
                         />
                       )}
-                      <span className="truncate font-mono text-[10px]">
-                        {(() => {
-                          if (lane.model) return lane.model;
-                          const assigned = modelsCatalog?.roleAssignments[lane.role];
-                          if (!assigned) return 'auto';
-                          const desc = modelsCatalog?.models.find((m) => m.id === assigned.model);
-                          return desc?.label ?? assigned.model;
-                        })()}
+                      <span className="truncate text-[10.5px]">
+                        <LiveStatusWord
+                          role={lane.role}
+                          active={isWorking}
+                          fallback={lane.footerLabel}
+                        />
                       </span>
                     </span>
                     <span className="shrink-0 font-mono text-[10px] tabular-nums">
@@ -782,7 +766,7 @@ export function AgentOrchestratorPanel({
                         aria-expanded={isOpen}
                         className="flex items-center justify-between border-t border-border/70 pt-2 text-[10px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
                       >
-                        <span>{isOpen ? 'Hide output' : 'View output'}</span>
+                        <span>{isOpen ? 'Hide summary' : 'View summary'}</span>
                         <ChevronDown
                           className={cn(
                             'h-3.5 w-3.5 transition-transform duration-200',
@@ -802,9 +786,20 @@ export function AgentOrchestratorPanel({
                               key={fi}
                               className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-foreground"
                             >
-                              <span className="font-mono font-semibold">{f.location}:</span> {f.issue}
+                              {f.issue}
                             </div>
                           ))}
+                          {(() => {
+                            const usedModel =
+                              lane.model ?? modelsCatalog?.roleAssignments[lane.role]?.model;
+                            const pretty = humanModelName(usedModel, modelsCatalog);
+                            if (!pretty) return null;
+                            return (
+                              <p className="pt-1 text-[10px] text-muted-foreground/80">
+                                Powered by {pretty}
+                              </p>
+                            );
+                          })()}
                         </div>
                       </Collapse>
                     </>

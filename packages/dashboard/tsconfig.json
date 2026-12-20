@@ -12,6 +12,7 @@
     { "path": "../persistence" },
     { "path": "../notifications" },
     { "path": "../orchestrator" },
+    { "path": "../providers" },
     { "path": "../runtimes" }
   ]
 }
