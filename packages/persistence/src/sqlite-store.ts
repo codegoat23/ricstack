@@ -71,6 +71,7 @@ interface RawJobRow {
   updated_at: string;
   ended_at: string | null;
   error_message: string | null;
+  paused_until?: string | null;
 }
 
 function rowToJob(row: RawJobRow): JobRecord {
@@ -104,6 +105,7 @@ function rowToJob(row: RawJobRow): JobRecord {
     updatedAt: row.updated_at,
     endedAt: row.ended_at,
     errorMessage: row.error_message,
+    pausedUntil: row.paused_until ?? null,
   };
 }
 
@@ -396,6 +398,12 @@ const MIGRATIONS: Array<{ version: number; disableFk?: boolean; sql: string }> =
       CREATE INDEX IF NOT EXISTS idx_figma_proposals_status ON figma_change_proposals(status, created_at DESC);
     `,
   },
+  {
+    version: 4,
+    sql: `
+      ALTER TABLE jobs ADD COLUMN paused_until TEXT;
+    `,
+  },
 ];
 
 export class SqlitePersistenceStore implements PersistenceStore {
@@ -680,7 +688,8 @@ export class SqlitePersistenceStore implements PersistenceStore {
         cost_usd = ?,
         updated_at = ?,
         ended_at = ?,
-        error_message = ?
+        error_message = ?,
+        paused_until = ?
        WHERE id = ?`,
     ).run(
       job.source,
@@ -708,6 +717,7 @@ export class SqlitePersistenceStore implements PersistenceStore {
       job.updatedAt,
       job.endedAt,
       job.errorMessage,
+      job.pausedUntil ?? null,
       job.id,
     );
   }

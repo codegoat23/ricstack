@@ -422,12 +422,43 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
     }
   };
 
+  // Jobs paused by a model usage limit resume on their own when the limit resets.
+  const resumeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const scheduleResume = (jobId: string, pausedUntil: string) => {
+    const existing = resumeTimers.get(jobId);
+    if (existing) clearTimeout(existing);
+    // setTimeout caps at ~24.8 days; limits never get close, but stay safe.
+    const delay = Math.min(Math.max(0, Date.parse(pausedUntil) - Date.now()) + 1_000, 2_000_000_000);
+    const timer = setTimeout(() => {
+      resumeTimers.delete(jobId);
+      triggerDrive(jobId);
+    }, delay);
+    timer.unref?.();
+    resumeTimers.set(jobId, timer);
+  };
+
   const triggerDrive = (jobId: string) => {
     if (!autoDrive || !activeOrchestrator) return;
-    void activeOrchestrator.driveJob(jobId).catch(() => {
-      // Errors are recorded in PersistenceStore & emitted on eventBus
-    });
+    void activeOrchestrator
+      .driveJob(jobId)
+      .then((job) => {
+        if (job.pausedUntil && Date.parse(job.pausedUntil) > Date.now()) {
+          scheduleResume(job.id, job.pausedUntil);
+        }
+      })
+      .catch(() => {
+        // Errors are recorded in PersistenceStore & emitted on eventBus
+      });
   };
+
+  const scheduleExistingPausedJobs = async () => {
+    if (!autoDrive) return;
+    const jobs = await activeStore.listJobs().catch(() => []);
+    for (const job of jobs) {
+      if (job.pausedUntil) scheduleResume(job.id, job.pausedUntil);
+    }
+  };
+  void scheduleExistingPausedJobs();
 
   const figmaWatcher = new FigmaWatcherService({
     store: activeStore,
@@ -449,6 +480,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
     activeRepoRoot = next.repoRoot;
     activeTokenService = next.tokenService;
     activeOrchestrator = next.orchestrator;
+    void scheduleExistingPausedJobs();
     recalledFromPath = null;
     isFallbackHub = false;
 
@@ -1707,6 +1739,8 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
     port: actualPort,
     close: async () => {
       figmaWatcher.stop();
+      for (const timer of resumeTimers.values()) clearTimeout(timer);
+      resumeTimers.clear();
       unsubEvent?.();
       unsubJob?.();
       for (const client of sseClients) {

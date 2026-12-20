@@ -1,3 +1,4 @@
+import { parseRetryAfterHeader, RateLimitError } from '@ricstack/core';
 import type {
   ModelProvider,
   ProviderMessage,
@@ -130,7 +131,13 @@ export class OpenAIProvider implements ModelProvider {
 
         if (res.status === 429 || res.status >= 500) {
           const errText = await res.text().catch(() => '');
-          lastErr = new Error(`OpenAI API error (${res.status}): ${errText.slice(0, 400)}`);
+          const message = `OpenAI API error (${res.status}): ${errText.slice(0, 400)}`;
+          if (res.status === 429) {
+            const resetAt = parseRetryAfterHeader(res.headers.get('retry-after'));
+            lastErr = new RateLimitError(message, resetAt);
+          } else {
+            lastErr = new Error(message);
+          }
           if (attempt < this.maxRetries) {
             await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
             continue;

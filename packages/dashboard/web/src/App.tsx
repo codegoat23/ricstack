@@ -18,6 +18,7 @@ import { SubmitIdeaDialog } from '@/features/submissions/SubmitIdeaDialog';
 import { CodeArtifactsTab } from '@/features/workbench/CodeArtifactsTab';
 import { NotificationsDrawer } from '@/features/workbench/NotificationsDrawer';
 import { OrchestratorChatFloat } from '@/features/workbench/OrchestratorChatFloat';
+import { RateLimitCountdown } from '@/features/workbench/RateLimitCountdown';
 import { TopBar } from '@/features/workbench/TopBar';
 import { api } from '@/lib/api';
 import { humanErrorSummary, humanStageName } from '@/lib/humanize';
@@ -539,7 +540,15 @@ export function App() {
                       />
                     </div>
 
-                    {detail.job.errorMessage && overview?.interactiveEnabled && (() => {
+                    {detail.job.pausedUntil && Date.parse(detail.job.pausedUntil) > Date.now() - 60_000 ? (
+                      <RateLimitCountdown
+                        job={detail.job}
+                        busy={actionBusy}
+                        onResumeNow={
+                          overview?.interactiveEnabled ? (id) => void handleRetryJob(id) : undefined
+                        }
+                      />
+                    ) : detail.job.errorMessage && overview?.interactiveEnabled && (() => {
                       const errInfo = humanErrorSummary(detail.job.errorMessage);
                       return (
                         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs">

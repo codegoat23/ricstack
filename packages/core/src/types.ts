@@ -370,6 +370,8 @@ export interface JobRecord {
   updatedAt: string;
   endedAt: string | null;
   errorMessage: string | null;
+  /** Set while the job waits for a model usage/rate limit to reset (ISO time); resumes after. */
+  pausedUntil?: string | null;
 }
 
 export interface ApprovalTokenRecord {

@@ -7,7 +7,7 @@ import { GateRunner, GitManager, runGit } from '@ricstack/execution';
 import { InMemoryGitHubGateway } from '@ricstack/github';
 import { ArtifactStore, SqlitePersistenceStore } from '@ricstack/persistence';
 import { MockRuntime, RuntimeRegistry, type AgentRunRequest } from '@ricstack/runtimes';
-import { MAX_STAGE_ATTEMPTS, RicStackOrchestrator } from '../src/index.js';
+import { MAX_STAGE_ATTEMPTS, RicStackOrchestrator, type RateLimitWaitInfo } from '../src/index.js';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -202,7 +202,7 @@ describe('Orchestrator loop resilience', () => {
       if (req.role === 'builder') return commitWork(req.workspaceDir, req.round);
       if (req.role === 'reviewer-code') {
         codeReviewerCalls++;
-        if (codeReviewerCalls === 1) throw new Error('rate limited');
+        if (codeReviewerCalls === 1) throw new Error('socket hang up');
         return PASS;
       }
       if (req.role === 'approver') return APPROVE;
@@ -251,4 +251,101 @@ describe('Orchestrator loop resilience', () => {
     expect(builderPrompts.get(3)).toContain('round-1/review-code.md — not yet re-reviewed');
     expect(builderPrompts.get(3)).toContain('UNIQUE-REVIEW-NOTE');
   });
+
+  describe('usage limits', () => {
+    const expirePause = async (store: SqlitePersistenceStore, jobId: string) => {
+      await store.updateJob(jobId, { pausedUntil: new Date(Date.now() - 1000).toISOString() });
+    };
+
+    it('pauses on a usage limit, counts down in runQueue, then resumes and merges', async () => {
+      let builderCalls = 0;
+      const h = await createHarness(async (req) => {
+        if (req.role === 'intake') return INTAKE;
+        if (req.role === 'spec') return SPEC;
+        if (req.role === 'builder') {
+          builderCalls++;
+          if (builderCalls === 1) throw new Error("Claude CLI exited with code 1: You've hit your usage limit. Try again in 2 hours 5 minutes.");
+          return commitWork(req.workspaceDir, req.round);
+        }
+        if (req.role.startsWith('reviewer-')) return PASS;
+        if (req.role === 'approver') return APPROVE;
+        throw new Error(`Unexpected role ${req.role}`);
+      });
+      seedIssue(h.github, 5);
+
+      const waits: RateLimitWaitInfo[] = [];
+      const started = Date.now();
+      const touched = await h.orchestrator.runQueue({
+        onRateLimitWait: (info) => waits.push(info),
+        // Simulate the limit resetting while we "sleep".
+        sleep: async () => {
+          for (const id of waits.at(-1)?.jobIds ?? []) await expirePause(h.store, id);
+        },
+      });
+
+      expect(waits).toHaveLength(1);
+      const expectedMs = (2 * 60 + 5) * 60_000 + 30_000; // reported reset + 30s safety buffer
+      expect(waits[0]!.resumeAt.getTime() - started).toBeGreaterThanOrEqual(expectedMs - 5_000);
+      expect(waits[0]!.resumeAt.getTime() - started).toBeLessThanOrEqual(expectedMs + 5_000);
+
+      const job = touched.find((j) => j.issueNumber === 5)!;
+      expect(job.stage).toBe('merged');
+      expect(job.pausedUntil ?? null).toBeNull();
+      const types = (await h.store.listEvents(job.id, 200)).map((e) => e.type);
+      expect(types).toContain('rate_limited');
+      expect(types).toContain('rate_limit_resumed');
+      expect(types).not.toContain('stage_error');
+    });
+
+    it('does not count limits as failures, and backs off when no reset time is given', async () => {
+      const h = await createHarness(async (req) => {
+        if (req.role === 'intake') return INTAKE;
+        if (req.role === 'spec') return SPEC;
+        if (req.role === 'builder') throw new Error('OpenAI API error (429): Rate limit exceeded');
+        throw new Error(`Unexpected role ${req.role}`);
+      });
+      seedIssue(h.github, 6);
+
+      const backoffs: number[] = [];
+      for (let i = 0; i < MAX_STAGE_ATTEMPTS + 2; i++) {
+        const before = Date.now();
+        const job = await h.orchestrator.runIssue(6); // resolves (paused) instead of throwing
+        expect(job.stage).toBe('build');
+        backoffs.push(Math.round((Date.parse(job.pausedUntil!) - before) / 60_000));
+        // While paused, driving again does nothing.
+        expect((await h.orchestrator.runIssue(6)).pausedUntil).toBe(job.pausedUntil);
+        await expirePause(h.store, job.id);
+      }
+      expect(backoffs).toEqual([5, 10, 20, 40, 60]);
+    });
+
+    it('pauses instead of instantly retrying a reviewer that hit its limit', async () => {
+      let codeReviewerCalls = 0;
+      const h = await createHarness(async (req) => {
+        if (req.role === 'intake') return INTAKE;
+        if (req.role === 'spec') return SPEC;
+        if (req.role === 'builder') return commitWork(req.workspaceDir, req.round);
+        if (req.role === 'reviewer-code') {
+          codeReviewerCalls++;
+          if (codeReviewerCalls === 1) throw new Error('Codex CLI exited with code 1: usage limit reached, resets at 11:59 PM');
+          return PASS;
+        }
+        if (req.role === 'approver') return APPROVE;
+        throw new Error(`Unexpected role ${req.role}`);
+      });
+      seedIssue(h.github, 8);
+
+      const paused = await h.orchestrator.runIssue(8);
+      expect(paused.stage).toBe('review');
+      const resume = new Date(paused.pausedUntil!); // 11:59 PM + 30s safety buffer
+      expect([resume.getHours(), resume.getMinutes(), resume.getSeconds()]).toEqual([23, 59, 30]);
+      expect(codeReviewerCalls).toBe(1);
+
+      await expirePause(h.store, paused.id);
+      const done = await h.orchestrator.runIssue(8);
+      expect(done.stage).toBe('merged');
+      expect(codeReviewerCalls).toBe(2);
+    });
+  });
 });
+

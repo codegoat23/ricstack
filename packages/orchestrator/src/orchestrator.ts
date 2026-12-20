@@ -50,6 +50,8 @@ import {
   type SpecOutput,
   type SubmissionInput,
   type TokenUsage,
+  detectRateLimit,
+  RateLimitError,
 } from '@ricstack/core';
 import { captureVisualPreview, GateRunner, GitManager, PortAllocator } from '@ricstack/execution';
 import { parseFigmaUrl, type FigmaDesignSnapshot, type FigmaMcpGateway } from '@ricstack/figma';
@@ -117,6 +119,21 @@ export const MAX_STAGE_ATTEMPTS = 3;
 /** Attempts per reviewer within one review stage run (a reviewer's model call can flake). */
 const REVIEWER_ATTEMPTS = 2;
 export const RETRY_REQUESTED_EVENT = 'retry_requested';
+/** Extra wait after a reported limit reset, so we don't resume a few seconds too early. */
+const RATE_LIMIT_RESUME_BUFFER_MS = 30_000;
+const RATE_LIMIT_BASE_BACKOFF_MS = 5 * 60_000;
+const RATE_LIMIT_MAX_BACKOFF_MS = 60 * 60_000;
+
+/** True while a job is waiting for a model usage/rate limit to reset. */
+export function isRateLimitPaused(job: Pick<JobRecord, 'pausedUntil'>, now: number = Date.now()): boolean {
+  return Boolean(job.pausedUntil && Date.parse(job.pausedUntil) > now);
+}
+
+export interface RateLimitWaitInfo {
+  jobIds: string[];
+  resumeAt: Date;
+  remainingMs: number;
+}
 
 export class RicStackOrchestrator {
   readonly repoRoot: string;
@@ -469,8 +486,24 @@ export class RicStackOrchestrator {
     return this.driveJob(job.id);
   }
 
-  async runQueue(options: { concurrency?: number } = {}): Promise<JobRecord[]> {
+  async runQueue(
+    options: {
+      concurrency?: number;
+      /** Wait for paused (usage-limited) jobs to reset and resume them. Default true. */
+      waitForRateLimits?: boolean;
+      /** Give up waiting when the earliest reset is further away than this. Default 12h. */
+      maxRateLimitWaitMs?: number;
+      /** Called about once a minute while waiting, for a countdown display. */
+      onRateLimitWait?: (info: RateLimitWaitInfo) => void;
+      /** Test hook. */
+      sleep?: (ms: number) => Promise<void>;
+    } = {},
+  ): Promise<JobRecord[]> {
     const concurrency = options.concurrency ?? this.config.workflow.concurrency;
+    const waitForRateLimits = options.waitForRateLimits ?? true;
+    const maxWaitMs = options.maxRateLimitWaitMs ?? 12 * 60 * 60_000;
+    const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    const paused = new Map<string, number>(); // jobId -> resume time (ms)
     const touched = new Map<string, JobRecord>();
     const activePromises = new Map<string, Promise<void>>();
     // Jobs that failed during this run are not relaunched by it (no hot retry loop);
@@ -493,6 +526,12 @@ export class RicStackOrchestrator {
           const existing = await this.store.getJob(item.jobId!);
           if (!existing) continue;
           if (activePromises.has(existing.id) || failedThisRun.has(existing.id)) continue;
+          if (isRateLimitPaused(existing)) {
+            paused.set(existing.id, Date.parse(existing.pausedUntil!));
+            touched.set(existing.id, existing);
+            continue;
+          }
+          paused.delete(existing.id);
           job = existing.stage === 'needs_info' ? await this.reopenNeedsInfoJob(existing) : existing;
         }
 
@@ -503,6 +542,7 @@ export class RicStackOrchestrator {
         const p = this.driveJob(job.id)
           .then((finalJob) => {
             touched.set(finalJob.id, finalJob);
+            if (isRateLimitPaused(finalJob)) paused.set(finalJob.id, Date.parse(finalJob.pausedUntil!));
           })
           .catch(async () => {
             failedThisRun.add(job.id);
@@ -518,10 +558,36 @@ export class RicStackOrchestrator {
       return startedAny;
     };
 
+    const nextResume = (): number | null => {
+      for (const [id, at] of paused) if (at <= Date.now()) paused.delete(id);
+      return paused.size > 0 ? Math.min(...paused.values()) : null;
+    };
+
     while (true) {
       await launchEligible();
-      if (activePromises.size === 0) break;
-      await Promise.race(activePromises.values());
+      const resumeAt = waitForRateLimits ? nextResume() : null;
+
+      if (activePromises.size === 0) {
+        if (resumeAt === null || resumeAt - Date.now() > maxWaitMs) break;
+        // Nothing else to do: count down until the earliest usage limit resets.
+        const remainingMs = Math.max(0, resumeAt - Date.now());
+        options.onRateLimitWait?.({
+          jobIds: [...paused.entries()].filter(([, at]) => at === resumeAt).map(([id]) => id),
+          resumeAt: new Date(resumeAt),
+          remainingMs,
+        });
+        await sleep(Math.min(remainingMs, 60_000));
+        continue;
+      }
+
+      // Wake up when a running job finishes, or when a paused job's limit resets.
+      const waiters: Array<Promise<unknown>> = [...activePromises.values()];
+      let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+      if (resumeAt !== null) {
+        waiters.push(new Promise<void>((r) => (wakeTimer = setTimeout(r, Math.max(0, resumeAt - Date.now())))));
+      }
+      await Promise.race(waiters);
+      if (wakeTimer) clearTimeout(wakeTimer); // never keep the process alive for a stale timer
     }
 
     return Array.from(touched.values());
@@ -593,6 +659,11 @@ export class RicStackOrchestrator {
   }
 
   async driveJob(jobId: string): Promise<JobRecord> {
+    const before = await this.store.getJob(jobId);
+    if (before && isRateLimitPaused(before)) {
+      return before; // still waiting for a usage/rate limit to reset
+    }
+
     const acquired = await this.store.acquireLease(jobId, this.workerId, this.leaseTtlMs);
     if (!acquired) {
       const existing = await this.store.getJob(jobId);
@@ -609,6 +680,12 @@ export class RicStackOrchestrator {
         }
 
         await this.store.renewLease(jobId, this.workerId, this.leaseTtlMs);
+
+        if (job.pausedUntil) {
+          const resumed = await this.store.updateJob(jobId, { pausedUntil: null, errorMessage: null });
+          await this.emit(resumed, 'rate_limit_resumed', `Usage limit reset; resuming stage ${resumed.stage}`);
+          continue;
+        }
 
         switch (job.stage) {
           case 'intake':
@@ -645,6 +722,11 @@ export class RicStackOrchestrator {
       }
     } catch (err) {
       const latest = await this.store.getJob(jobId);
+      const limit = detectRateLimit(err);
+      if (limit && latest && !isTerminalStage(latest.stage) && !isWaitingStage(latest.stage)) {
+        // A usage/rate limit is not a failure: wait for the reset, then pick up where we left off.
+        return this.pauseForRateLimit(latest, err as Error, limit.resetAt);
+      }
       if (latest && !isTerminalStage(latest.stage) && !isWaitingStage(latest.stage)) {
         const message = this.redactor.redact((err as Error).message);
         await this.store.updateJob(jobId, { errorMessage: message });
@@ -692,11 +774,39 @@ export class RicStackOrchestrator {
     return count;
   }
 
+  private async pauseForRateLimit(job: JobRecord, err: Error, resetAt: Date | null): Promise<JobRecord> {
+    let until = resetAt ? new Date(resetAt.getTime() + RATE_LIMIT_RESUME_BUFFER_MS) : null;
+    if (!until) {
+      // No reset time in the message: back off 5, 10, 20, 40, then 60 minutes.
+      const events = await this.store.listEvents(job.id, 200);
+      let previous = 0;
+      for (let i = events.length - 1; i >= 0; i--) {
+        const e = events[i]!;
+        if (e.type === 'stage_transition' || e.type === RETRY_REQUESTED_EVENT) break;
+        if (e.type === 'rate_limited') previous++;
+      }
+      const backoffMs = Math.min(RATE_LIMIT_MAX_BACKOFF_MS, RATE_LIMIT_BASE_BACKOFF_MS * 2 ** previous);
+      until = new Date(Date.now() + backoffMs);
+    }
+    const reason = this.redactor.redact(err.message).slice(0, 300);
+    const paused = await this.store.updateJob(job.id, {
+      pausedUntil: until.toISOString(),
+      errorMessage: `Paused: model usage limit reached. Resumes automatically at ${until.toISOString()}. (${reason})`,
+    });
+    await this.emit(
+      paused,
+      'rate_limited',
+      `Usage limit reached in stage ${job.stage}; pausing until ${until.toISOString()}${resetAt ? '' : ' (no reset time given, backing off)'}`,
+      { resumeAt: until.toISOString(), explicitReset: Boolean(resetAt) },
+    );
+    return paused;
+  }
+
   /** Clears a job's error and resets its failure count so the next drive gets fresh attempts. */
   async requestRetry(jobId: string, actor = 'operator'): Promise<JobRecord> {
     const job = await this.store.getJob(jobId);
     if (!job) throw new Error(`Job not found: ${jobId}`);
-    const cleared = await this.store.updateJob(jobId, { errorMessage: null });
+    const cleared = await this.store.updateJob(jobId, { errorMessage: null, pausedUntil: null });
     await this.emit(cleared, RETRY_REQUESTED_EVENT, `Retry of stage ${cleared.stage} requested by ${actor}`);
     return cleared;
   }
@@ -1725,6 +1835,7 @@ export class RicStackOrchestrator {
             return;
           } catch (err) {
             lastErr = err;
+            if (detectRateLimit(err)) break; // retrying now would hit the same limit
             if (attempt < REVIEWER_ATTEMPTS) {
               await this.emit(
                 job,
@@ -1739,6 +1850,19 @@ export class RicStackOrchestrator {
     );
     const failedReviewers = reviewerNames.filter((_, i) => outcomes[i]!.status === 'rejected');
     if (failedReviewers.length > 0) {
+      // If any reviewer hit a usage limit, pause the job until the latest reset among them.
+      const limits = outcomes
+        .filter((o): o is PromiseRejectedResult => o.status === 'rejected')
+        .map((o) => ({ reason: o.reason as Error, info: detectRateLimit(o.reason) }))
+        .filter((l) => l.info !== null);
+      if (limits.length > 0) {
+        const resets = limits.map((l) => l.info!.resetAt?.getTime() ?? 0);
+        const latestReset = Math.max(...resets);
+        throw new RateLimitError(
+          `Reviewer usage limit reached: ${limits.map((l) => l.reason.message).join('; ')}`,
+          latestReset > 0 ? new Date(latestReset) : null,
+        );
+      }
       const reasons = failedReviewers.map((lens) => {
         const outcome = outcomes[reviewerNames.indexOf(lens)] as PromiseRejectedResult;
         return `${lens}: ${(outcome.reason as Error)?.message ?? String(outcome.reason)}`;

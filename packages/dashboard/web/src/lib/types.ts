@@ -145,6 +145,8 @@ export interface JobSummary {
   updatedAt: string;
   endedAt: string | null;
   errorMessage: string | null;
+  /** Set while waiting for a model usage limit to reset; the job resumes on its own after. */
+  pausedUntil?: string | null;
 }
 
 export interface OverviewResponse {

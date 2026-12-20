@@ -222,12 +222,30 @@ export async function runCli(
         console.log(`[${ev.jobId}] (${ev.stage} r${ev.round}) ${ev.message}`);
       });
 
+      const printCountdown = (resumeAt: Date, remainingMs: number, jobIds: string[]) => {
+        console.log(
+          `⏸  Model usage limit reached (${jobIds.join(', ') || 'job'}). ` +
+            `Resuming in ${formatCountdown(remainingMs)} at ${resumeAt.toLocaleTimeString()}…`,
+        );
+      };
+
       if (typeof flags.issue === 'string') {
-        const job = await orch.runIssue(Number(flags.issue));
+        let job = await orch.runIssue(Number(flags.issue));
+        // Wait out usage limits and resume, counting down once a minute.
+        while (job.pausedUntil && Date.parse(job.pausedUntil) > Date.now()) {
+          const resumeAt = new Date(job.pausedUntil);
+          const remainingMs = resumeAt.getTime() - Date.now();
+          printCountdown(resumeAt, remainingMs, [job.id]);
+          await new Promise((r) => setTimeout(r, Math.min(remainingMs, 60_000)));
+          if (Date.now() >= resumeAt.getTime()) job = await orch.runIssue(Number(flags.issue));
+        }
         console.log('\n' + formatJobsTable([job]));
       } else {
         const concurrency = typeof flags.concurrency === 'string' ? Number(flags.concurrency) : undefined;
-        const jobs = await orch.runQueue({ concurrency });
+        const jobs = await orch.runQueue({
+          concurrency,
+          onRateLimitWait: ({ resumeAt, remainingMs, jobIds }) => printCountdown(resumeAt, remainingMs, jobIds),
+        });
         console.log('\n' + formatJobsTable(jobs));
       }
       return 0;
@@ -332,4 +350,13 @@ export async function runCli(
   console.error(`Unknown command: ${command}`);
   printHelp();
   return 1;
+}
+
+/** 3725000 → "1h 2m 5s" */
+export function formatCountdown(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  return [h ? `${h}h` : '', h || m ? `${m}m` : '', `${sec}s`].filter(Boolean).join(' ');
 }

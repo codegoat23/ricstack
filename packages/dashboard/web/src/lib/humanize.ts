@@ -91,6 +91,13 @@ export function humanErrorSummary(errorMessage: string): {
 } {
   const lower = errorMessage.toLowerCase();
 
+  if (lower.startsWith('paused: model usage limit') || lower.includes('usage limit') || lower.includes('rate limit')) {
+    return {
+      headline: 'The AI model hit its usage limit, so this job is resting.',
+      suggestion: 'It resumes automatically when the limit resets. Use "Resume now" if you already have more quota.',
+    };
+  }
+
   if (lower.includes('401') && lower.includes('figma')) {
     return {
       headline: "Couldn't sign into Figma directly with the current token.",
@@ -450,4 +457,14 @@ export function humanizeWorkflowEvent(
     isError: false,
     isInternalPlumbing: false,
   };
+}
+
+/** 3725000 → "1h 02m 05s" */
+export function formatCountdown(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}h ${pad(m)}m ${pad(sec)}s` : m > 0 ? `${m}m ${pad(sec)}s` : `${sec}s`;
 }
