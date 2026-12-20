@@ -259,7 +259,7 @@ export class AntigravityCliRuntime implements AgentRuntime {
         ...extraArgs,
       ];
 
-      if (canMutate) {
+      if (canMutate || request.role === 'design-inspector') {
         args.push('--dangerously-skip-permissions');
       }
 
@@ -364,7 +364,7 @@ export class ClaudeCliRuntime implements AgentRuntime {
     if (modelId && modelId !== 'default') {
       args.push('--model', modelId);
     }
-    if (canMutate) {
+    if (canMutate || request.role === 'design-inspector') {
       args.push('--dangerously-skip-permissions');
     } else {
       args.push('--permission-mode', 'plan');

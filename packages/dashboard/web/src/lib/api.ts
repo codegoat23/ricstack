@@ -194,6 +194,10 @@ export const api = {
     }>(`/api/jobs/${encodeURIComponent(jobId)}`, {
       method: 'DELETE',
     }),
+  retryJob: (jobId: string) =>
+    fetchJson<{ ok: true; job: JobSummary }>(`/api/jobs/${encodeURIComponent(jobId)}/retry`, {
+      method: 'POST',
+    }),
   getJobArtifact: (jobId: string, artifactPath: string) =>
     fetchJson<{ jobId: string; path: string; content: string }>(
       `/api/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(artifactPath)}`,

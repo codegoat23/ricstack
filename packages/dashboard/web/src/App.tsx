@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Bell, Plus } from '@/components/icons';
+import { Bell, Plus, RotateCw } from '@/components/icons';
 import { Confirmation } from '@/components/ai-elements/confirmation';
 import { Plan } from '@/components/ai-elements/plan';
 import { GlassToaster } from '@/components/liquid-glass/glass-toast';
@@ -379,6 +379,23 @@ export function App() {
     [refreshList],
   );
 
+  const handleRetryJob = React.useCallback(
+    async (jobId: string) => {
+      setActionBusy(true);
+      try {
+        const res = await api.retryJob(jobId);
+        notify.info('Retrying stage', `Resuming ${res.job.id} at stage "${res.job.stage}".`);
+        await refreshList();
+        await refreshDetail(jobId);
+      } catch (err) {
+        notify.error('Retry failed', (err as Error).message);
+      } finally {
+        setActionBusy(false);
+      }
+    },
+    [refreshList, refreshDetail],
+  );
+
   const overviewStats = React.useMemo(() => {
     if (!detail) return null;
     const uniqueRoles = new Set(detail.usage.map((u) => u.role));
@@ -499,6 +516,28 @@ export function App() {
                         sublabel={`Workspace: ${formatCurrency(overview?.totalCostUsd ?? 0)}`}
                       />
                     </div>
+
+                    {detail.job.errorMessage && overview?.interactiveEnabled && (
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-semibold text-rose-500 dark:text-rose-300">
+                            Stage "{detail.job.stage}" paused with an error
+                          </div>
+                          <div className="break-words font-mono text-[11px] text-foreground/90">
+                            {detail.job.errorMessage}
+                          </div>
+                        </div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={actionBusy}
+                          onClick={() => void handleRetryJob(detail.job.id)}
+                        >
+                          <RotateCw className={actionBusy ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'} />
+                          Retry Stage
+                        </Button>
+                      </div>
+                    )}
 
                     {(detail.job.stage === 'awaiting_approval' ||
                       detail.job.stage === 'needs_human') &&

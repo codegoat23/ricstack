@@ -1384,6 +1384,28 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
       }
     }
 
+    const jobRetryMatch = /^\/api\/jobs\/([^/]+)\/retry$/.exec(pathname);
+    if (req.method === 'POST' && jobRetryMatch) {
+      if (!activeOrchestrator) {
+        sendJson(res, 503, { error: 'Connect GitHub to retry live orchestrator jobs.' });
+        return;
+      }
+      const jobId = decodeURIComponent(jobRetryMatch[1]!);
+      try {
+        const existing = await activeStore.getJob(jobId);
+        if (!existing) {
+          sendJson(res, 404, { error: 'Job not found' });
+          return;
+        }
+        const cleared = await activeStore.updateJob(jobId, { errorMessage: null });
+        triggerDrive(cleared.id);
+        sendJson(res, 200, { ok: true, job: cleared });
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
     const jobActionMatch = /^\/api\/jobs\/([^/]+)\/(approve|feedback|reject)$/.exec(pathname);
     if (req.method === 'POST' && jobActionMatch) {
       if (!activeOrchestrator) {

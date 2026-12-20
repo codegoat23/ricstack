@@ -52,7 +52,7 @@ import {
   type TokenUsage,
 } from '@ricstack/core';
 import { captureVisualPreview, GateRunner, GitManager, PortAllocator } from '@ricstack/execution';
-import type { FigmaMcpGateway } from '@ricstack/figma';
+import { parseFigmaUrl, type FigmaDesignSnapshot, type FigmaMcpGateway } from '@ricstack/figma';
 import type { GitHubGateway } from '@ricstack/github';
 import type { FactoryNotifier } from '@ricstack/notifications';
 import { ArtifactStore, type PersistenceStore } from '@ricstack/persistence';
@@ -714,7 +714,14 @@ export class RicStackOrchestrator {
     }
 
     if (result.output.decision === 'ACCEPT') {
-      const shouldInspectFigma = Boolean(job.figmaUrl && this.config.figma.enabled && this.figma);
+      const hasCliMcpRuntime =
+        this.runtimes.has('antigravity') ||
+        this.runtimes.has('claude-cli') ||
+        this.runtimes.has('codex-cli') ||
+        this.runtimes.has('gemini-cli');
+      const shouldInspectFigma = Boolean(
+        job.figmaUrl && this.config.figma.enabled && (this.figma || hasCliMcpRuntime),
+      );
       const nextStage = shouldInspectFigma ? 'design_inspect' : 'routing';
       const next = await this.store.transitionJob(
         job.id,
@@ -750,36 +757,100 @@ export class RicStackOrchestrator {
   }
 
   private async runDesignInspectStage(job: JobRecord): Promise<void> {
-    if (!job.figmaUrl || !this.figma) {
+    if (!job.figmaUrl) {
       const skipped = await this.store.transitionJob(
         job.id,
         'routing',
         {},
-        'Skipping design inspection (no Figma URL or Figma MCP gateway configured)',
+        'Skipping design inspection (no Figma URL provided)',
       );
       this.eventBus.emitJobUpdated(skipped);
       return;
     }
 
-    const snapshot = await this.figma.inspectDesign(job.figmaUrl);
-    const { screenshot, ...snapshotWithoutRawImage } = snapshot;
-    this.artifacts.writeJson(job.id, 'figma-snapshot.json', {
-      ...snapshotWithoutRawImage,
-      hasScreenshot: Boolean(screenshot),
-    });
+    const target = await this.resolveDispatchTarget(
+      job,
+      'design-inspector',
+      this.config.routing.defaults.designInspector,
+    );
+    const runtime = this.runtimes.get(target.runtime);
+    const cliMcpCapable = new Set(['antigravity', 'claude-cli', 'codex-cli', 'gemini-cli']).has(
+      target.runtime,
+    );
 
-    const inspectorImages: ProviderImageAttachment[] = [];
-    if (screenshot?.base64) {
-      this.artifacts.writeBinary(
+    if (!this.figma && !cliMcpCapable) {
+      const skipped = await this.store.transitionJob(
         job.id,
-        'figma-screenshot.png',
-        Buffer.from(screenshot.base64, 'base64'),
+        'routing',
+        {},
+        'Skipping design inspection (no Figma MCP gateway configured)',
       );
-      inspectorImages.push({
-        mimeType: screenshot.mimeType || 'image/png',
-        base64: screenshot.base64,
-        label: 'Figma Design Screenshot',
+      this.eventBus.emitJobUpdated(skipped);
+      return;
+    }
+
+    let snapshot: FigmaDesignSnapshot | null = null;
+    let directError: string | null = null;
+    if (this.figma) {
+      try {
+        snapshot = await this.figma.inspectDesign(job.figmaUrl);
+      } catch (err) {
+        directError = this.redactor.redact((err as Error).message);
+        if (!cliMcpCapable) {
+          throw err;
+        }
+      }
+    }
+
+    const ref = snapshot?.ref ?? parseFigmaUrl(job.figmaUrl);
+    const inspectorImages: ProviderImageAttachment[] = [];
+    let designContextText: string;
+    let metadataText: string | null = null;
+    let variableDefsText: string | null = null;
+
+    if (snapshot) {
+      const { screenshot, ...snapshotWithoutRawImage } = snapshot;
+      this.artifacts.writeJson(job.id, 'figma-snapshot.json', {
+        ...snapshotWithoutRawImage,
+        hasScreenshot: Boolean(screenshot),
       });
+
+      if (screenshot?.base64) {
+        this.artifacts.writeBinary(
+          job.id,
+          'figma-screenshot.png',
+          Buffer.from(screenshot.base64, 'base64'),
+        );
+        inspectorImages.push({
+          mimeType: screenshot.mimeType || 'image/png',
+          base64: screenshot.base64,
+          label: 'Figma Design Screenshot',
+        });
+      }
+      designContextText = snapshot.designContext;
+      metadataText = snapshot.metadata;
+      variableDefsText = snapshot.variableDefs;
+    } else {
+      await this.emit(
+        job,
+        'figma_mcp_delegated',
+        `Direct Figma HTTP MCP unavailable (${directError ?? 'not configured'}) — delegating live Figma inspection to ${target.runtime} CLI's built-in Figma MCP plugin`,
+      );
+      this.artifacts.writeJson(job.id, 'figma-snapshot.json', {
+        ref,
+        delegatedToRuntime: target.runtime,
+        directError,
+        capturedAt: nowIso(),
+        hasScreenshot: false,
+      });
+      designContextText = [
+        `LIVE FIGMA MCP INSPECTION REQUIRED (delegated to ${target.runtime} CLI):`,
+        `Use your configured Figma MCP tools (such as get_design_context, get_metadata, get_variable_defs, and get_screenshot) to directly inspect this Figma design before producing the JSON Design Brief:`,
+        `- Figma URL: ${ref.url}`,
+        `- fileKey: ${ref.fileKey}`,
+        `- nodeId: ${ref.nodeId ?? '(inspect root/top-level frames via get_metadata first)'}`,
+        'Extract real screens, design tokens (colors, typography, spacing, radii), reusable components, layout guidelines, and interactions directly from the live Figma MCP tool results.',
+      ].join('\n');
     }
 
     const issueMd = this.artifacts.readText(job.id, 'issue.md') ?? '';
@@ -788,18 +859,12 @@ export class RicStackOrchestrator {
       this.config,
       instructions,
       issueMd,
-      snapshot.ref.url,
-      snapshot.designContext,
-      snapshot.metadata,
-      snapshot.variableDefs,
+      ref.url,
+      designContextText,
+      metadataText,
+      variableDefsText,
     );
 
-    const target = await this.resolveDispatchTarget(
-      job,
-      'design-inspector',
-      this.config.routing.defaults.designInspector,
-    );
-    const runtime = this.runtimes.get(target.runtime);
     const result = await runtime.run<DesignBriefOutput>({
       jobId: job.id,
       round: job.round,
@@ -841,7 +906,7 @@ export class RicStackOrchestrator {
       job.id,
       'routing',
       { intake: updatedIntake, errorMessage: null },
-      `Inspected Figma design (${snapshot.ref.fileKey}${snapshot.ref.nodeId ? `#${snapshot.ref.nodeId}` : ''}) -> ${result.output.screens.length} screen(s)`,
+      `Inspected Figma design (${ref.fileKey}${ref.nodeId ? `#${ref.nodeId}` : ''}${snapshot ? '' : ` via ${target.runtime} MCP`}) -> ${result.output.screens.length} screen(s)`,
     );
     this.eventBus.emitJobUpdated(next);
   }
