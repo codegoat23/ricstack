@@ -1456,7 +1456,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
           sendJson(res, 404, { error: 'Job not found' });
           return;
         }
-        const cleared = await activeStore.updateJob(jobId, { errorMessage: null });
+        const cleared = await activeOrchestrator.requestRetry(jobId, 'dashboard-user');
         triggerDrive(cleared.id);
         sendJson(res, 200, { ok: true, job: cleared });
       } catch (err) {

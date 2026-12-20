@@ -112,6 +112,12 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+/** Failures allowed in one stage and round before the job is escalated to a human. */
+export const MAX_STAGE_ATTEMPTS = 3;
+/** Attempts per reviewer within one review stage run (a reviewer's model call can flake). */
+const REVIEWER_ATTEMPTS = 2;
+export const RETRY_REQUESTED_EVENT = 'retry_requested';
+
 export class RicStackOrchestrator {
   readonly repoRoot: string;
   readonly config: RicStackConfig;
@@ -467,6 +473,9 @@ export class RicStackOrchestrator {
     const concurrency = options.concurrency ?? this.config.workflow.concurrency;
     const touched = new Map<string, JobRecord>();
     const activePromises = new Map<string, Promise<void>>();
+    // Jobs that failed during this run are not relaunched by it (no hot retry loop);
+    // the next run resumes them, and repeated failures escalate to a human.
+    const failedThisRun = new Set<string>();
 
     const launchEligible = async (): Promise<boolean> => {
       const queue = await this.planQueue();
@@ -483,16 +492,22 @@ export class RicStackOrchestrator {
         } else {
           const existing = await this.store.getJob(item.jobId!);
           if (!existing) continue;
-          if (activePromises.has(existing.id)) continue;
+          if (activePromises.has(existing.id) || failedThisRun.has(existing.id)) continue;
           job = existing.stage === 'needs_info' ? await this.reopenNeedsInfoJob(existing) : existing;
         }
 
         if (activePromises.has(job.id)) continue;
         startedAny = true;
 
+        // One job's failure must not abort the queue run or orphan the other running jobs.
         const p = this.driveJob(job.id)
           .then((finalJob) => {
             touched.set(finalJob.id, finalJob);
+          })
+          .catch(async () => {
+            failedThisRun.add(job.id);
+            const latest = await this.store.getJob(job.id).catch(() => null);
+            if (latest) touched.set(latest.id, latest);
           })
           .finally(() => {
             activePromises.delete(job.id);
@@ -634,11 +649,56 @@ export class RicStackOrchestrator {
         const message = this.redactor.redact((err as Error).message);
         await this.store.updateJob(jobId, { errorMessage: message });
         await this.emit(latest, 'stage_error', `Error in stage ${latest.stage}: ${message}`);
+
+        // Stop retrying the same broken stage forever: after N failures in this stage and
+        // round, hand the job to a human instead of resuming it on every queue run.
+        const failures = await this.countConsecutiveStageErrors(latest);
+        if (failures >= MAX_STAGE_ATTEMPTS) {
+          try {
+            await this.escalateToHuman(
+              latest,
+              `Stage "${latest.stage}" failed ${failures} times in round ${latest.round}`,
+              `Last error: ${message}\n\nFix the cause (model sign-in, CLI install, network), then send feedback or retry the job.`,
+            );
+            const escalated = await this.store.getJob(jobId);
+            if (escalated) return escalated;
+          } catch (escalationErr) {
+            await this.emit(
+              latest,
+              'stage_error',
+              `Could not escalate after repeated failures: ${this.redactor.redact((escalationErr as Error).message)}`,
+            );
+          }
+        }
       }
       throw err;
     } finally {
       await this.store.releaseLease(jobId, this.workerId);
     }
+  }
+
+  /**
+   * Counts stage_error events for the job's current stage and round since it last changed
+   * stage or a human asked for a retry (newest events first).
+   */
+  private async countConsecutiveStageErrors(job: JobRecord): Promise<number> {
+    const events = await this.store.listEvents(job.id, 200);
+    let count = 0;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i]!;
+      if (e.type === 'stage_transition' || e.type === RETRY_REQUESTED_EVENT) break;
+      if (e.type === 'stage_error' && e.stage === job.stage && e.round === job.round) count++;
+    }
+    return count;
+  }
+
+  /** Clears a job's error and resets its failure count so the next drive gets fresh attempts. */
+  async requestRetry(jobId: string, actor = 'operator'): Promise<JobRecord> {
+    const job = await this.store.getJob(jobId);
+    if (!job) throw new Error(`Job not found: ${jobId}`);
+    const cleared = await this.store.updateJob(jobId, { errorMessage: null });
+    await this.emit(cleared, RETRY_REQUESTED_EVENT, `Retry of stage ${cleared.stage} requested by ${actor}`);
+    return cleared;
   }
 
   private async resolveDispatchTarget(
@@ -1131,13 +1191,24 @@ export class RicStackOrchestrator {
       if (prevChecks && prevChecks.startsWith('GATE: FAIL')) {
         sections.push(`### Previous Round ${prevRound} Gate Failure\n${prevChecks}`);
       }
-      const reviewFiles = this.artifacts
-        .listArtifacts(job.id)
-        .filter((f) => f.startsWith(`round-${prevRound}/review-`) && f.endsWith('.md'));
-      for (const rf of reviewFiles) {
-        const content = this.artifacts.readText(job.id, rf);
+      // Use each reviewer's most recent verdict from any earlier round. A round that failed the
+      // gate has no reviews, so looking only at the previous round would silently drop review
+      // feedback that was never re-checked.
+      const latestReviewByLens = new Map<string, { round: number; file: string }>();
+      for (const f of this.artifacts.listArtifacts(job.id)) {
+        const m = /^round-(\d+)\/review-([^/]+)\.md$/.exec(f);
+        if (!m) continue;
+        const round = Number(m[1]);
+        const lens = m[2]!;
+        if (round >= job.round) continue;
+        const current = latestReviewByLens.get(lens);
+        if (!current || round > current.round) latestReviewByLens.set(lens, { round, file: f });
+      }
+      for (const [, { round, file }] of [...latestReviewByLens.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+        const content = this.artifacts.readText(job.id, file);
         if (content && content.startsWith('VERDICT: CHANGES')) {
-          sections.push(`### Requested Changes (${rf})\n${content}`);
+          const note = round < prevRound ? ' — not yet re-reviewed' : '';
+          sections.push(`### Requested Changes (${file}${note})\n${content}`);
         }
       }
     }
@@ -1567,8 +1638,7 @@ export class RicStackOrchestrator {
 
     const currentVerdicts: Record<string, 'PASS' | 'CHANGES' | 'pending'> = { ...job.reviews };
 
-    await Promise.all(
-      reviewerNames.map(async (lens) => {
+    const runReviewer = async (lens: string): Promise<void> => {
         const already = completedByLens.get(lens);
         if (already) {
           currentVerdicts[lens] = already.verdict;
@@ -1642,8 +1712,39 @@ export class RicStackOrchestrator {
         currentVerdicts[lens] = res.output.verdict;
         const updated = await this.store.updateJob(job.id, { reviews: { ...currentVerdicts } });
         await this.emit(updated, 'review_completed', `Reviewer "${lens}" returned ${res.output.verdict}`);
+    };
+
+    // Run reviewers in parallel; retry a failing reviewer once. Finished reviews are saved per
+    // commit, so if one still fails, a later attempt only re-runs the reviewers that failed.
+    const outcomes = await Promise.allSettled(
+      reviewerNames.map(async (lens) => {
+        let lastErr: unknown;
+        for (let attempt = 1; attempt <= REVIEWER_ATTEMPTS; attempt++) {
+          try {
+            await runReviewer(lens);
+            return;
+          } catch (err) {
+            lastErr = err;
+            if (attempt < REVIEWER_ATTEMPTS) {
+              await this.emit(
+                job,
+                'reviewer_retry',
+                `Reviewer "${lens}" failed (attempt ${attempt}/${REVIEWER_ATTEMPTS}): ${this.redactor.redact((err as Error).message)}`,
+              );
+            }
+          }
+        }
+        throw lastErr;
       }),
     );
+    const failedReviewers = reviewerNames.filter((_, i) => outcomes[i]!.status === 'rejected');
+    if (failedReviewers.length > 0) {
+      const reasons = failedReviewers.map((lens) => {
+        const outcome = outcomes[reviewerNames.indexOf(lens)] as PromiseRejectedResult;
+        return `${lens}: ${(outcome.reason as Error)?.message ?? String(outcome.reason)}`;
+      });
+      throw new Error(`Reviewer(s) failed after ${REVIEWER_ATTEMPTS} attempts — ${reasons.join('; ')}`);
+    }
 
     const requestedChanges = reviewerNames.filter((r) => currentVerdicts[r] !== 'PASS');
 
