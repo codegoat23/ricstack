@@ -329,7 +329,7 @@ export class SystemModelDiscovery {
               args: ['models'],
               cwd,
               env: cleanEnv,
-              timeoutMs: 12_000,
+              timeoutMs: 30_000,
             });
             if (res.exitCode === 0) {
               const parsed = parseAgyModelsOutput(res.stdout);
@@ -348,7 +348,66 @@ export class SystemModelDiscovery {
               }
             }
           } catch {
-            // agy not installed or not signed in
+            // If `agy models` timed out (slow network/cold start), verify if `agy` binary exists
+            try {
+              const helpRes = await runner({
+                command: 'agy',
+                args: ['--help'],
+                cwd,
+                env: cleanEnv,
+                timeoutMs: 4_000,
+              });
+              if (helpRes.exitCode === 0) {
+                const fallbackModels: SystemModelDescriptor[] = [
+                  {
+                    id: 'antigravity:gemini-4-neon-medium',
+                    runtime: 'antigravity',
+                    provider: 'antigravity',
+                    model: 'gemini-4-neon-medium',
+                    label: 'Gemini Neon (Medium)',
+                    source: 'antigravity-cli',
+                    tier: 'primary',
+                    specialty: 'reasoning',
+                    costModel: 'subscription',
+                  },
+                  {
+                    id: 'antigravity:claude-sonnet-5-5-medium',
+                    runtime: 'antigravity',
+                    provider: 'antigravity',
+                    model: 'claude-sonnet-5-5-medium',
+                    label: 'Claude Sonnet 5.5 (Medium)',
+                    source: 'antigravity-cli',
+                    tier: 'primary',
+                    specialty: 'coding',
+                    costModel: 'subscription',
+                  },
+                  {
+                    id: 'antigravity:gemini-4-hydrogen-medium',
+                    runtime: 'antigravity',
+                    provider: 'antigravity',
+                    model: 'gemini-4-hydrogen-medium',
+                    label: 'Gemini Hydrogen (Medium)',
+                    source: 'antigravity-cli',
+                    tier: 'fast',
+                    specialty: 'fast',
+                    costModel: 'subscription',
+                  },
+                ];
+                return {
+                  source: {
+                    id: 'antigravity',
+                    name: 'Antigravity CLI (agy)',
+                    kind: 'antigravity-cli' as const,
+                    available: true,
+                    modelCount: fallbackModels.length,
+                    detail: 'Antigravity CLI detected (click Scan to refresh full model list)',
+                  },
+                  models: fallbackModels,
+                };
+              }
+            } catch {
+              // agy binary not installed
+            }
           }
           return {
             source: {

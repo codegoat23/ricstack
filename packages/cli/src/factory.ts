@@ -281,7 +281,7 @@ export async function createLiveOrchestrator(
         : null;
 
   const discovery = new SystemModelDiscovery();
-  const catalog = await discovery.discover({ vault: workspace.vault });
+  let catalog = await discovery.discover({ vault: workspace.vault });
 
   const providers = new ProviderRegistry().register(new MockProvider());
   const openAiKey = workspace.vault.resolveSecret('openai', 'OPENAI_API_KEY');
@@ -312,18 +312,20 @@ export async function createLiveOrchestrator(
     );
   }
 
-  // Register any locally discovered OpenAI-compatible servers (Ollama, LM Studio)
-  for (const src of catalog.sources) {
-    if (src.kind === 'local-server' && src.available && src.baseUrl) {
-      providers.register(
-        new OpenAIProvider({
-          id: src.id,
-          apiKey: 'local-no-key-required',
-          baseUrl: src.baseUrl,
-        }),
-      );
+  const registerLocalProviders = (cat: typeof catalog) => {
+    for (const src of cat.sources) {
+      if (src.kind === 'local-server' && src.available && src.baseUrl && !providers.has(src.id)) {
+        providers.register(
+          new OpenAIProvider({
+            id: src.id,
+            apiKey: 'local-no-key-required',
+            baseUrl: src.baseUrl,
+          }),
+        );
+      }
     }
-  }
+  };
+  registerLocalProviders(catalog);
 
   let emailGateway: EmailGateway | null = null;
   if (workspace.config.notifications.email.provider === 'zoho' && workspace.vault.get('zoho-mail')) {
@@ -378,23 +380,12 @@ export async function createLiveOrchestrator(
       }),
     );
 
-  // Register official installed coding-agent CLIs discovered on this system
-  const availableSources = new Set(catalog.sources.filter((s) => s.available).map((s) => s.id));
-  if (availableSources.has('antigravity')) {
-    runtimes.register(new AntigravityCliRuntime({ redactor: workspace.redactor }));
-  }
-  if (availableSources.has('claude-cli')) {
-    runtimes.register(new ClaudeCliRuntime({ redactor: workspace.redactor }));
-  }
-  if (availableSources.has('codex-cli')) {
-    runtimes.register(new CodexCliRuntime({ redactor: workspace.redactor }));
-  }
-  if (availableSources.has('gemini-cli')) {
-    runtimes.register(new GeminiCliRuntime({ redactor: workspace.redactor }));
-  }
-
-  const registeredRuntimes = new Set(runtimes.list());
-  const registeredNativeProviders = new Set(providers.list().filter((id) => id !== 'mock'));
+  // Register official coding-agent CLI runtimes (lightweight wrappers; invoked only when discovered/selected)
+  runtimes
+    .register(new AntigravityCliRuntime({ redactor: workspace.redactor }))
+    .register(new ClaudeCliRuntime({ redactor: workspace.redactor }))
+    .register(new CodexCliRuntime({ redactor: workspace.redactor }))
+    .register(new GeminiCliRuntime({ redactor: workspace.redactor }));
 
   return new RicStackOrchestrator({
     repoRoot: workspace.repoRoot,
@@ -402,15 +393,27 @@ export async function createLiveOrchestrator(
     store: workspace.store,
     artifacts: workspace.artifacts,
     runtimes,
-    resolveAgentTarget: (role, configured) =>
-      resolveEffectiveAgentTarget({
+    resolveAgentTarget: async (role, configured) => {
+      if (catalog.models.length === 0) {
+        catalog = await discovery.discover({ vault: workspace.vault, forceRefresh: true });
+        registerLocalProviders(catalog);
+      }
+      const availableCliRuntimes = new Set(
+        catalog.sources
+          .filter((s) => s.available && s.kind !== 'cloud-api' && s.kind !== 'local-server')
+          .map((s) => s.id),
+      );
+      const activeRuntimes = new Set<string>(['native', 'mock', ...availableCliRuntimes]);
+      const registeredNativeProviders = new Set(providers.list().filter((id) => id !== 'mock'));
+      return resolveEffectiveAgentTarget({
         role,
         configured,
         config: workspace.config,
         catalog,
-        registeredRuntimes,
+        registeredRuntimes: activeRuntimes,
         registeredNativeProviders,
-      }),
+      });
+    },
     github,
     ...(resolvedGitHubToken
       ? {
