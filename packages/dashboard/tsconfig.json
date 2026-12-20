@@ -2,17 +2,41 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "rootDir": "src",
-    "outDir": "dist/server"
+    "outDir": "dist/server",
+    "baseUrl": ".",
+    "paths": {
+      "@/*": [
+        "./web/src/*"
+      ]
+    }
   },
-  "include": ["src/**/*.ts"],
+  "include": [
+    "src/**/*.ts"
+  ],
   "references": [
-    { "path": "../core" },
-    { "path": "../execution" },
-    { "path": "../figma" },
-    { "path": "../persistence" },
-    { "path": "../notifications" },
-    { "path": "../orchestrator" },
-    { "path": "../providers" },
-    { "path": "../runtimes" }
+    {
+      "path": "../core"
+    },
+    {
+      "path": "../execution"
+    },
+    {
+      "path": "../figma"
+    },
+    {
+      "path": "../persistence"
+    },
+    {
+      "path": "../notifications"
+    },
+    {
+      "path": "../orchestrator"
+    },
+    {
+      "path": "../providers"
+    },
+    {
+      "path": "../runtimes"
+    }
   ]
 }

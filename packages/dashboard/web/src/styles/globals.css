@@ -200,3 +200,23 @@ pre,
     background-image: none;
   }
 }
+
+/* uiarc component tokens (used by components/arc/*, e.g. the countdown), mapped onto the
+   dashboard's own palette and type scale so arc components match the rest of the UI. */
+:root,
+.dark {
+  --text-muted: var(--muted-foreground);
+  --font-body: var(--font-sans);
+  --font-display: var(--font-sans);
+  --tracking-body: 0;
+  --tracking-display: -0.02em;
+  --text-xs: 0.6875rem;
+  --text-sm: 0.75rem;
+  --text-4xl: 2.25rem;
+  --text-5xl: 3rem;
+  --space-3: 0.75rem;
+  --radius-pill: 9999px;
+  --duration-standard: 200ms;
+  --duration-considered: 320ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+}

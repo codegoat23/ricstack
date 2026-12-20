@@ -1,12 +1,15 @@
 import * as React from 'react';
+import { Countdown, type CountdownUnit } from '@/components/arc/countdown/countdown';
 import { Clock, RotateCw } from '@/components/icons';
 import { Button } from '@/components/ui/button';
-import { formatCountdown, humanStageName } from '@/lib/humanize';
+import { humanStageName } from '@/lib/humanize';
 import type { JobSummary } from '@/lib/types';
 
+const DAY_MS = 86_400_000;
+
 /**
- * Shown while a job waits for a model usage limit to reset. Counts down every second; the
- * server resumes the job by itself when the timer reaches zero.
+ * Shown while a job waits for a model usage limit to reset. The uiarc Countdown rolls down to
+ * the reset time and morphs into "Resuming" at zero; the server resumes the job by itself.
  */
 export function RateLimitCountdown({
   job,
@@ -18,17 +21,17 @@ export function RateLimitCountdown({
   onResumeNow?: (jobId: string) => void;
 }) {
   const resumeAt = job.pausedUntil ? Date.parse(job.pausedUntil) : NaN;
-  const [now, setNow] = React.useState(() => Date.now());
+  const [resuming, setResuming] = React.useState(() => resumeAt <= Date.now());
 
   React.useEffect(() => {
-    if (Number.isNaN(resumeAt)) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    setResuming(resumeAt <= Date.now());
   }, [resumeAt]);
 
   if (Number.isNaN(resumeAt)) return null;
-  const remainingMs = resumeAt - now;
-  const resuming = remainingMs <= 0;
+
+  // Hours absorb days for short waits ("26h 10m"); show days only for multi-day limits.
+  const units: CountdownUnit[] =
+    resumeAt - Date.now() > DAY_MS ? ['days', 'hours', 'minutes'] : ['hours', 'minutes', 'seconds'];
 
   return (
     <div
@@ -38,21 +41,24 @@ export function RateLimitCountdown({
     >
       <div className="flex min-w-0 flex-1 items-start gap-2.5">
         <Clock className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
-        <div className="min-w-0 space-y-1">
+        <div className="min-w-0 space-y-1.5">
           <div className="font-semibold text-amber-700 dark:text-amber-300">
             {humanStageName(job.stage)} resting · model usage limit reached
           </div>
-          <div className="text-foreground/90">
-            {resuming ? (
-              'Limit reset — resuming now…'
-            ) : (
-              <>
-                Resumes automatically in{' '}
-                <span className="font-mono font-semibold tabular-nums">{formatCountdown(remainingMs)}</span>{' '}
-                <span className="text-muted-foreground">
-                  (at {new Date(resumeAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})
-                </span>
-              </>
+          <div className="flex flex-wrap items-center gap-2 text-foreground/90">
+            <span>{resuming ? 'Limit reset —' : 'Resumes automatically in'}</span>
+            <Countdown
+              target={resumeAt}
+              units={units}
+              variant="compact"
+              completeLabel="Resuming…"
+              label="Job resumes in"
+              onComplete={() => setResuming(true)}
+            />
+            {!resuming && (
+              <span className="text-muted-foreground">
+                at {new Date(resumeAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              </span>
             )}
           </div>
         </div>
