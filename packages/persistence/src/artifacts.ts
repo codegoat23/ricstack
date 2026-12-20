@@ -15,6 +15,13 @@ export class ArtifactStore {
     return assertWithinDirectory(this.jobsRoot, jobId);
   }
 
+  deleteJobArtifacts(jobId: string): boolean {
+    const jobDir = this.getJobDir(jobId);
+    if (!fs.existsSync(jobDir)) return false;
+    fs.rmSync(jobDir, { recursive: true, force: true });
+    return true;
+  }
+
   writeText(jobId: string, relativePath: string, content: string): string {
     const jobDir = this.getJobDir(jobId);
     const fullPath = assertWithinDirectory(jobDir, relativePath);

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { GitChangedFile } from '@ricstack/core';
+import { SecretRedactor, type GitChangedFile } from '@ricstack/core';
 
 export interface ExecResult {
   exitCode: number;
@@ -113,6 +113,76 @@ export class GitManager {
     }
 
     return mgr;
+  }
+
+  /**
+   * Clones a GitHub portfolio repository into `targetDir` securely.
+   * Passes the OAuth/PAT token only as an ephemeral `-c http.extraheader` CLI option
+   * so `.git/config` stores the clean HTTPS URL with zero embedded credentials.
+   */
+  static async clonePortfolioRepo(options: {
+    cloneUrl: string;
+    targetDir: string;
+    token?: string;
+    defaultBranch?: string;
+  }): Promise<GitManager> {
+    const resolvedTarget = path.resolve(options.targetDir);
+    const gitDir = path.join(resolvedTarget, '.git');
+    if (fs.existsSync(gitDir)) {
+      return new GitManager(resolvedTarget);
+    }
+
+    const parentDir = path.dirname(resolvedTarget);
+    fs.mkdirSync(parentDir, { recursive: true });
+
+    const useHttpAuth =
+      Boolean(options.token) && /^https?:\/\//i.test(options.cloneUrl.trim());
+    const basicHeader = useHttpAuth
+      ? Buffer.from(`x-access-token:${options.token}`, 'utf8').toString('base64')
+      : null;
+    const redactor = new SecretRedactor(
+      [options.token ?? '', basicHeader ?? ''].filter(Boolean),
+    );
+
+    const buildCloneArgs = (includeBranch: boolean): string[] => {
+      const args: string[] = [];
+      if (basicHeader) {
+        args.push('-c', `http.extraheader=Authorization: Basic ${basicHeader}`);
+      }
+      args.push('clone');
+      if (includeBranch && options.defaultBranch) {
+        args.push('--branch', options.defaultBranch);
+      }
+      args.push(options.cloneUrl, resolvedTarget);
+      return args;
+    };
+
+    try {
+      const first = await runGit(parentDir, buildCloneArgs(Boolean(options.defaultBranch)), true);
+      if (first.exitCode !== 0 && options.defaultBranch) {
+        if (fs.existsSync(resolvedTarget)) {
+          fs.rmSync(resolvedTarget, { recursive: true, force: true });
+        }
+        const retry = await runGit(parentDir, buildCloneArgs(false), true);
+        if (retry.exitCode !== 0) {
+          throw new Error(
+            redactor.redact(
+              `git clone failed (${retry.exitCode}): ${(retry.stderr || retry.stdout).trim()}`,
+            ),
+          );
+        }
+      } else if (first.exitCode !== 0) {
+        throw new Error(
+          redactor.redact(
+            `git clone failed (${first.exitCode}): ${(first.stderr || first.stdout).trim()}`,
+          ),
+        );
+      }
+    } catch (err) {
+      throw new Error(redactor.redact((err as Error).message));
+    }
+
+    return new GitManager(resolvedTarget);
   }
 
   async getRemoteUrl(remote = 'origin'): Promise<string | null> {

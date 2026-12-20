@@ -1,14 +1,17 @@
 import * as React from 'react';
 import {
+  Check,
   CheckCircle2,
   Cpu,
   ExternalLink,
   Figma,
+  FolderOpen,
   Github,
   Globe,
   Play,
   Plug,
   Plus,
+  RotateCw,
   Save,
   ShieldCheck,
   Trash,
@@ -38,9 +41,13 @@ import type {
   DashboardConfigResponse,
   FigmaWatchCheckResponse,
   FigmaWatchStatusResponse,
+  GitHubPortfolioRepoItem,
   McpPreset,
   McpServerConfig,
   McpTestResponse,
+  SystemModelDescriptor,
+  SystemModelsResponse,
+  WorkspacesResponse,
 } from '@/lib/types';
 import { cn, formatRelativeTime } from '@/lib/utils';
 
@@ -186,11 +193,22 @@ function ToggleRow({
 
 export interface ConfigSidebarProps {
   configData: DashboardConfigResponse | null;
+  workspaces?: WorkspacesResponse | null;
+  modelsCatalog?: SystemModelsResponse | null;
+  modelsRefreshing?: boolean;
   figmaWatch?: FigmaWatchStatusResponse | null;
   figmaWatchBusy?: boolean;
   interactiveEnabled?: boolean;
   onConfigSaved: (next: DashboardConfigResponse) => void;
   onOpenAuth: (target: AuthTarget) => void;
+  onRefreshModels?: (force?: boolean) => Promise<SystemModelsResponse | null>;
+  onSwitchWorkspace?: (repoRoot: string) => Promise<WorkspacesResponse>;
+  onConfigurePortfolioRepo?: (payload: {
+    owner: string;
+    repo: string;
+    cloneUrl: string;
+    defaultBranch?: string;
+  }) => Promise<WorkspacesResponse>;
   onCheckFigmaWatch?: () => Promise<FigmaWatchCheckResponse>;
   onApproveFigmaProposal?: (proposalId: string) => Promise<void>;
   onDismissFigmaProposal?: (proposalId: string) => Promise<void>;
@@ -198,11 +216,17 @@ export interface ConfigSidebarProps {
 
 export function ConfigSidebar({
   configData,
+  workspaces,
+  modelsCatalog,
+  modelsRefreshing = false,
   figmaWatch,
   figmaWatchBusy = false,
   interactiveEnabled = false,
   onConfigSaved,
   onOpenAuth,
+  onRefreshModels,
+  onSwitchWorkspace,
+  onConfigurePortfolioRepo,
   onCheckFigmaWatch,
   onApproveFigmaProposal,
   onDismissFigmaProposal,
@@ -242,6 +266,12 @@ export function ConfigSidebar({
     authEnvVar: '',
   });
   const [recipientsInput, setRecipientsInput] = React.useState('');
+  const [portfolioRepos, setPortfolioRepos] = React.useState<GitHubPortfolioRepoItem[]>([]);
+  const [portfolioLoading, setPortfolioLoading] = React.useState(false);
+  const [portfolioLoaded, setPortfolioLoaded] = React.useState(false);
+  const [portfolioError, setPortfolioError] = React.useState<string | null>(null);
+  const [portfolioQuery, setPortfolioQuery] = React.useState('');
+  const [switchingRepoKey, setSwitchingRepoKey] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (configData?.config && !dirty) {
@@ -249,6 +279,38 @@ export function ConfigSidebar({
       setRecipientsInput(configData.config.notifications.email.defaultRecipients.join(', '));
     }
   }, [configData, dirty]);
+
+  const loadPortfolioRepos = React.useCallback(async () => {
+    setPortfolioLoading(true);
+    setPortfolioError(null);
+    try {
+      const res = await api.listGitHubRepos();
+      setPortfolioRepos(res.repos);
+      setPortfolioLoaded(true);
+    } catch (err) {
+      setPortfolioError((err as Error).message);
+    } finally {
+      setPortfolioLoading(false);
+    }
+  }, []);
+
+  const githubConnectedFlag = Boolean(configData?.connections?.github?.connected);
+  React.useEffect(() => {
+    if (githubConnectedFlag && !portfolioLoaded && !portfolioLoading) {
+      void loadPortfolioRepos();
+    }
+  }, [githubConnectedFlag, portfolioLoaded, portfolioLoading, loadPortfolioRepos]);
+
+  const filteredPortfolioRepos = React.useMemo(() => {
+    const q = portfolioQuery.trim().toLowerCase();
+    if (!q) return portfolioRepos;
+    return portfolioRepos.filter(
+      (r) =>
+        r.fullName.toLowerCase().includes(q) ||
+        (r.description ?? '').toLowerCase().includes(q) ||
+        (r.language ?? '').toLowerCase().includes(q),
+    );
+  }, [portfolioRepos, portfolioQuery]);
 
   const mutateDraft = (updater: (next: DashboardConfig) => void) => {
     setDraft((prev) => {
@@ -275,10 +337,16 @@ export function ConfigSidebar({
         mcp: draft.mcp,
         workflow: draft.workflow,
         github: draft.github,
+        routing: {
+          fallbackMode: draft.routing?.fallbackMode ?? 'auto',
+          preferredModel: draft.routing?.preferredModel ?? 'auto',
+          ...(draft.routing?.roleOverrides ? { roleOverrides: draft.routing.roleOverrides } : {}),
+        },
         notifications: {
           publicBaseUrl: draft.notifications.publicBaseUrl,
           email: {
             provider: draft.notifications.email.provider,
+            zohoRegion: draft.notifications.email.zohoRegion ?? 'com',
             from: draft.notifications.email.from ?? '',
             defaultRecipients: recipients,
           },
@@ -442,6 +510,7 @@ export function ConfigSidebar({
   const openaiConn = connections.openai;
   const anthropicConn = connections.anthropic;
   const geminiConn = connections.gemini;
+  const zohoMailConn = connections['zoho-mail'];
   const mailmooseConn = connections.mailmoose;
   const isFigmaDesktop = Boolean(
     draft?.figma.mcpUrl.includes('127.0.0.1') || draft?.figma.mcpUrl.includes('localhost'),
@@ -845,6 +914,213 @@ export function ConfigSidebar({
                 <p className="text-muted-foreground">Loading configuration...</p>
               ) : (
                 <div className="space-y-3">
+                  {/* System Model Discovery & Agent Role Assignment */}
+                  <div className="space-y-2 rounded-lg border border-border/80 bg-background/60 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                        <Cpu className="h-3.5 w-3.5" />
+                        System Models
+                      </span>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={modelsRefreshing || !onRefreshModels}
+                        onClick={async () => {
+                          const refreshed = await onRefreshModels?.(true);
+                          if (refreshed) {
+                            notify.success(
+                              'Models scanned',
+                              `Found ${refreshed.models.length} model${refreshed.models.length === 1 ? '' : 's'} across ${refreshed.sources.filter((s) => s.available).length} active source(s).`,
+                            );
+                          }
+                        }}
+                      >
+                        <RotateCw className={cn('h-3 w-3', modelsRefreshing && 'animate-spin')} />
+                        {modelsRefreshing ? 'Scanning...' : 'Scan'}
+                      </Button>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[10px] text-muted-foreground">
+                        Active Factory Model
+                      </label>
+                      <Select
+                        value={draft.routing?.preferredModel ?? 'auto'}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          mutateDraft((d) => {
+                            d.routing = {
+                              fallbackMode: d.routing?.fallbackMode ?? 'auto',
+                              ...(val !== 'auto' ? { preferredModel: val } : {}),
+                              ...(d.routing?.roleOverrides
+                                ? { roleOverrides: d.routing.roleOverrides }
+                                : {}),
+                            };
+                          });
+                        }}
+                      >
+                        <option value="auto">
+                          {modelsCatalog?.primary
+                            ? `Auto · Balanced (${modelsCatalog.primary.label})`
+                            : 'Auto · Best Available on System'}
+                        </option>
+                        {(() => {
+                          const groups = new Map<string, SystemModelDescriptor[]>();
+                          for (const m of modelsCatalog?.models ?? []) {
+                            const list = groups.get(m.source) ?? [];
+                            list.push(m);
+                            groups.set(m.source, list);
+                          }
+                          const groupLabels: Record<string, string> = {
+                            'antigravity-cli': 'Antigravity CLI (Subscription)',
+                            'claude-cli': 'Claude Code CLI',
+                            'codex-cli': 'OpenAI Codex CLI',
+                            'gemini-cli': 'Google Gemini CLI',
+                            'cloud-api': 'Connected Cloud APIs',
+                            'local-server': 'Local Servers (Ollama / LM Studio)',
+                          };
+                          return Array.from(groups.entries()).map(([src, items]) => (
+                            <optgroup key={src} label={groupLabels[src] ?? src}>
+                              {items.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.label}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ));
+                        })()}
+                      </Select>
+                    </div>
+
+                    <ToggleRow
+                      label="Auto-route to system models"
+                      description="Pull models from Antigravity, Claude, Codex, Ollama, or APIs"
+                      checked={(draft.routing?.fallbackMode ?? 'auto') === 'auto'}
+                      onChange={(next) =>
+                        mutateDraft((d) => {
+                          d.routing = {
+                            ...(d.routing ?? { fallbackMode: 'auto' }),
+                            fallbackMode: next ? 'auto' : 'strict',
+                          };
+                        })
+                      }
+                    />
+
+                    {modelsCatalog && modelsCatalog.models.length > 0 && (
+                      <div className="space-y-1.5 rounded-md border border-border/60 bg-background/70 px-2 py-2 text-[10px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold uppercase tracking-wider text-muted-foreground">
+                            Agent Role Assignments (10)
+                          </span>
+                          {draft.routing?.roleOverrides &&
+                            Object.keys(draft.routing.roleOverrides).length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  mutateDraft((d) => {
+                                    if (d.routing) {
+                                      delete d.routing.roleOverrides;
+                                    }
+                                  })
+                                }
+                                className="text-[9.5px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                              >
+                                Reset roles
+                              </button>
+                            )}
+                        </div>
+
+                        <div className="space-y-1">
+                          {(
+                            [
+                              ['Intake', 'intake'],
+                              ['Design Inspector', 'design-inspector'],
+                              ['Spec', 'spec'],
+                              ['Architect', 'architect'],
+                              ['Builder', 'builder'],
+                              ['Code Reviewer', 'reviewer-code'],
+                              ['UX Reviewer', 'reviewer-ux'],
+                              ['UI Reviewer', 'reviewer-ui'],
+                              ['Security Reviewer', 'reviewer-security'],
+                              ['Approver', 'approver'],
+                            ] as const
+                          ).map(([label, roleKey]) => {
+                            const override = draft.routing?.roleOverrides?.[roleKey];
+                            const globalPinned =
+                              draft.routing?.preferredModel &&
+                              draft.routing.preferredModel !== 'auto'
+                                ? draft.routing.preferredModel
+                                : null;
+                            const autoAssigned = modelsCatalog.roleAssignments[roleKey];
+                            const fallbackModelId = globalPinned ?? autoAssigned?.model ?? '';
+                            const fallbackDesc = modelsCatalog.models.find(
+                              (m) => m.id === fallbackModelId,
+                            );
+                            const currentVal = override?.model ?? '__auto__';
+
+                            return (
+                              <div
+                                key={roleKey}
+                                className="flex items-center justify-between gap-2"
+                              >
+                                <span className="shrink-0 text-[10px] font-medium text-muted-foreground">
+                                  {label}
+                                </span>
+                                <Select
+                                  aria-label={`${label} assigned model`}
+                                  value={currentVal}
+                                  onChange={(e) => {
+                                    const picked = e.target.value;
+                                    mutateDraft((d) => {
+                                      const nextOverrides = {
+                                        ...(d.routing?.roleOverrides ?? {}),
+                                      };
+                                      if (picked === '__auto__') {
+                                        delete nextOverrides[roleKey];
+                                      } else {
+                                        const found = modelsCatalog.models.find(
+                                          (m) => m.id === picked,
+                                        );
+                                        nextOverrides[roleKey] = {
+                                          runtime: found?.runtime ?? 'native',
+                                          model: picked,
+                                        };
+                                      }
+                                      d.routing = {
+                                        fallbackMode: d.routing?.fallbackMode ?? 'auto',
+                                        ...(d.routing?.preferredModel
+                                          ? { preferredModel: d.routing.preferredModel }
+                                          : {}),
+                                        ...(Object.keys(nextOverrides).length > 0
+                                          ? { roleOverrides: nextOverrides }
+                                          : {}),
+                                      };
+                                    });
+                                  }}
+                                  className="h-6 max-w-[11.5rem] truncate px-1.5 font-mono text-[9.5px]"
+                                >
+                                  <option value="__auto__">
+                                    {globalPinned
+                                      ? `Pinned · ${fallbackDesc?.label ?? globalPinned}`
+                                      : `Auto · ${fallbackDesc?.label ?? autoAssigned?.model ?? 'None'}`}
+                                  </option>
+                                  {modelsCatalog.models.map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                      {m.label}
+                                    </option>
+                                  ))}
+                                </Select>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="h-px bg-border/70" />
+
                   <div className="flex items-center justify-between">
                     <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                       <Plug className="h-3.5 w-3.5" />
@@ -1203,6 +1479,257 @@ export function ConfigSidebar({
                     </div>
                   </div>
 
+                  {/* Active & Recalled / Recent Workspaces */}
+                  {workspaces && (
+                    <div className="space-y-1.5 rounded-lg border border-border/80 bg-background/60 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                          <FolderOpen className="h-3 w-3" />
+                          Active Workspace
+                        </span>
+                        {workspaces.recalledFromPath ? (
+                          <Badge variant="outline" className="text-[9px]">
+                            Recalled
+                          </Badge>
+                        ) : workspaces.isFallbackHub ? (
+                          <Badge variant="warning" className="text-[9px]">
+                            Portfolio Hub
+                          </Badge>
+                        ) : null}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="truncate text-[11px] font-semibold text-foreground">
+                          {workspaces.activeGitHubFullName ?? workspaces.activeProjectName}
+                        </div>
+                        {workspaces.activeRepoRoot && (
+                          <div
+                            title={workspaces.activeRepoRoot}
+                            className="truncate font-mono text-[9.5px] text-muted-foreground"
+                          >
+                            {workspaces.activeRepoRoot}
+                          </div>
+                        )}
+                      </div>
+                      {workspaces.recent.length > 0 && (
+                        <div className="space-y-1 pt-1">
+                          <div className="text-[9.5px] font-medium uppercase tracking-wider text-muted-foreground">
+                            Recent Repositories
+                          </div>
+                          <div className="max-h-32 space-y-1 overflow-y-auto pr-0.5">
+                            {workspaces.recent.map((entry) => {
+                              const isCurrent =
+                                Boolean(workspaces.activeRepoRoot) &&
+                                entry.repoRoot.toLowerCase() ===
+                                  workspaces.activeRepoRoot!.toLowerCase();
+                              const busy = switchingRepoKey === `ws:${entry.repoRoot}`;
+                              return (
+                                <div
+                                  key={entry.repoRoot}
+                                  className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-background/70 px-2 py-1"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="truncate text-[11px] font-medium text-foreground">
+                                      {entry.githubOwner && entry.githubRepo
+                                        ? `${entry.githubOwner}/${entry.githubRepo}`
+                                        : entry.name}
+                                    </div>
+                                    <div
+                                      title={entry.repoRoot}
+                                      className="truncate font-mono text-[9px] text-muted-foreground"
+                                    >
+                                      {entry.repoRoot}
+                                    </div>
+                                  </div>
+                                  {isCurrent ? (
+                                    <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-medium text-foreground">
+                                      <Check className="h-3 w-3" />
+                                      Active
+                                    </span>
+                                  ) : (
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="outline"
+                                      disabled={
+                                        !workspaces.canSwitch ||
+                                        !onSwitchWorkspace ||
+                                        switchingRepoKey !== null
+                                      }
+                                      onClick={async () => {
+                                        if (!onSwitchWorkspace) return;
+                                        setSwitchingRepoKey(`ws:${entry.repoRoot}`);
+                                        try {
+                                          setDirty(false);
+                                          await onSwitchWorkspace(entry.repoRoot);
+                                          if (githubConn?.connected) {
+                                            void loadPortfolioRepos();
+                                          }
+                                        } catch (err) {
+                                          notify.error(
+                                            'Workspace switch failed',
+                                            (err as Error).message,
+                                          );
+                                        } finally {
+                                          setSwitchingRepoKey(null);
+                                        }
+                                      }}
+                                    >
+                                      {busy ? (
+                                        <AgentOrb state="connecting" orbSize={20} active />
+                                      ) : (
+                                        'Switch'
+                                      )}
+                                    </Button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* GitHub Portfolio Browser (Clone & Auto-Configure) */}
+                  <div className="space-y-2 rounded-lg border border-border/80 bg-background/60 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        GitHub Portfolio
+                      </span>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={!githubConn?.connected || portfolioLoading}
+                        onClick={() => void loadPortfolioRepos()}
+                      >
+                        <RotateCw
+                          className={cn('h-3 w-3', portfolioLoading && 'animate-spin')}
+                        />
+                        {portfolioLoading ? 'Loading...' : portfolioLoaded ? 'Refresh' : 'Load'}
+                      </Button>
+                    </div>
+
+                    {!githubConn?.connected ? (
+                      <p className="text-[10.5px] text-muted-foreground">
+                        Connect your GitHub account above to browse and configure any repository
+                        from your portfolio.
+                      </p>
+                    ) : (
+                      <>
+                        <Input
+                          placeholder="Search portfolio repos..."
+                          value={portfolioQuery}
+                          onChange={(e) => setPortfolioQuery(e.target.value)}
+                          className="h-7 text-[11px]"
+                        />
+
+                        {portfolioError && (
+                          <div className="rounded-md border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-500 dark:text-rose-300">
+                            {portfolioError}
+                          </div>
+                        )}
+
+                        {portfolioLoading && portfolioRepos.length === 0 ? (
+                          <div className="flex items-center gap-2 py-2 text-[10.5px] text-muted-foreground">
+                            <AgentOrb state="searching" orbSize={20} active />
+                            <span>Fetching GitHub portfolio...</span>
+                          </div>
+                        ) : filteredPortfolioRepos.length === 0 ? (
+                          <p className="py-1 text-[10.5px] text-muted-foreground">
+                            {portfolioLoaded
+                              ? 'No matching repositories found.'
+                              : 'Click Load to view repositories in your GitHub portfolio.'}
+                          </p>
+                        ) : (
+                          <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+                            {filteredPortfolioRepos.slice(0, 25).map((repo) => {
+                              const busyKey = `gh:${repo.fullName}`;
+                              const busy = switchingRepoKey === busyKey;
+                              return (
+                                <div
+                                  key={repo.id || repo.fullName}
+                                  className="flex items-start justify-between gap-2 rounded-md border border-border/60 bg-background/70 px-2 py-1.5"
+                                >
+                                  <div className="min-w-0 space-y-0.5">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="truncate text-[11px] font-medium text-foreground">
+                                        {repo.fullName}
+                                      </span>
+                                      {repo.private && (
+                                        <Badge variant="outline" className="px-1 py-0 text-[8.5px]">
+                                          Private
+                                        </Badge>
+                                      )}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1.5 text-[9.5px] text-muted-foreground">
+                                      {repo.language && <span>{repo.language}</span>}
+                                      <span className="font-mono">{repo.defaultBranch}</span>
+                                      {repo.configured && !repo.isActive && (
+                                        <span className="text-foreground">Configured</span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {repo.isActive ? (
+                                    <span className="inline-flex shrink-0 items-center gap-0.5 pt-0.5 text-[10px] font-medium text-foreground">
+                                      <Check className="h-3 w-3" />
+                                      Active
+                                    </span>
+                                  ) : (
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant={repo.configured ? 'outline' : 'default'}
+                                      disabled={
+                                        switchingRepoKey !== null ||
+                                        (repo.configured
+                                          ? !workspaces?.canSwitch || !onSwitchWorkspace
+                                          : !workspaces?.canConfigurePortfolio ||
+                                            !onConfigurePortfolioRepo)
+                                      }
+                                      onClick={async () => {
+                                        setSwitchingRepoKey(busyKey);
+                                        try {
+                                          setDirty(false);
+                                          if (repo.configured && repo.localPath && onSwitchWorkspace) {
+                                            await onSwitchWorkspace(repo.localPath);
+                                          } else if (onConfigurePortfolioRepo) {
+                                            await onConfigurePortfolioRepo({
+                                              owner: repo.owner,
+                                              repo: repo.name,
+                                              cloneUrl: repo.cloneUrl,
+                                              defaultBranch: repo.defaultBranch,
+                                            });
+                                          }
+                                          void loadPortfolioRepos();
+                                        } catch (err) {
+                                          notify.error(
+                                            `Could not open ${repo.fullName}`,
+                                            (err as Error).message,
+                                          );
+                                        } finally {
+                                          setSwitchingRepoKey(null);
+                                        }
+                                      }}
+                                    >
+                                      {busy ? (
+                                        <AgentOrb state="working" orbSize={20} active />
+                                      ) : repo.configured ? (
+                                        'Open'
+                                      ) : (
+                                        'Configure'
+                                      )}
+                                    </Button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+
                   <div className="grid grid-cols-2 gap-1.5">
                     <div className="space-y-1">
                       <label className="text-[10px] text-muted-foreground">Owner</label>
@@ -1261,19 +1788,44 @@ export function ConfigSidebar({
 
                   <div className="space-y-1.5">
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                      Notifications (MailMoose)
+                      Email Notifications
                     </div>
                     <Select
                       value={draft.notifications.email.provider}
                       onChange={(e) =>
                         mutateDraft((d) => {
-                          d.notifications.email.provider = e.target.value as 'mailmoose' | 'none';
+                          d.notifications.email.provider = e.target.value as
+                            | 'mailmoose'
+                            | 'zoho'
+                            | 'none';
                         })
                       }
                     >
+                      <option value="zoho">Zoho Mail (OAuth 2.0)</option>
                       <option value="mailmoose">MailMoose HTTP API</option>
                       <option value="none">Disabled</option>
                     </Select>
+                    {draft.notifications.email.provider === 'zoho' && (
+                      <Select
+                        value={draft.notifications.email.zohoRegion ?? 'com'}
+                        onChange={(e) =>
+                          mutateDraft((d) => {
+                            d.notifications.email.zohoRegion = e.target.value as
+                              | 'com'
+                              | 'eu'
+                              | 'in'
+                              | 'com.au'
+                              | 'jp';
+                          })
+                        }
+                      >
+                        <option value="com">Zoho Region: US (zoho.com)</option>
+                        <option value="eu">Zoho Region: EU (zoho.eu)</option>
+                        <option value="in">Zoho Region: IN (zoho.in)</option>
+                        <option value="com.au">Zoho Region: AU (zoho.com.au)</option>
+                        <option value="jp">Zoho Region: JP (zoho.jp)</option>
+                      </Select>
+                    )}
                     <Input
                       placeholder="Default recipients (comma-separated)"
                       value={recipientsInput}
@@ -1313,6 +1865,13 @@ export function ConfigSidebar({
                         kind: 'gemini' as const,
                         conn: geminiConn,
                         envSet: Boolean(envStatus.GEMINI_API_KEY),
+                      },
+                      {
+                        id: 'zoho-mail',
+                        label: 'Zoho Mail (OAuth)',
+                        kind: 'zoho-mail' as const,
+                        conn: zohoMailConn,
+                        envSet: false,
                       },
                       {
                         id: 'mailmoose',

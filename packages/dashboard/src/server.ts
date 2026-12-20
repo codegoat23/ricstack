@@ -4,8 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   CredentialVault,
+  isRicStackRepo,
   loadRepoConfig,
   saveRepoConfig,
+  WorkspaceRegistry,
   type ApproverOutput,
   type ArchitectureOutput,
   type BuilderOutput,
@@ -19,14 +21,17 @@ import {
   type RicStackConfig,
   type SpecOutput,
   type SubmissionInput,
+  type SystemModelCatalog,
 } from '@ricstack/core';
 import { GitManager } from '@ricstack/execution';
-import type { ApprovalTokenService } from '@ricstack/notifications';
+import { ZohoMailEmailGateway, type ApprovalTokenService, type ZohoRegion } from '@ricstack/notifications';
 import type { OrchestratorEventBus, RicStackOrchestrator } from '@ricstack/orchestrator';
 import type { ArtifactStore, PersistenceStore } from '@ricstack/persistence';
+import { SystemModelDiscovery } from '@ricstack/runtimes';
 import { FigmaWatcherService } from './figma-watcher.js';
 import {
   GitHubDeviceFlowManager,
+  listGitHubPortfolioRepos,
   verifyAnthropicKey,
   verifyFigmaToken,
   verifyGeminiKey,
@@ -35,6 +40,7 @@ import {
 } from './github-auth.js';
 import { McpOAuthError, McpOAuthManager } from './mcp-oauth.js';
 import { parseFigmaDesignUrl, probeHttpMcpServer } from './mcp-probe.js';
+import { ZohoOAuthManager } from './zoho-auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_WEB_DIR = path.resolve(__dirname, '../web');
@@ -48,12 +54,34 @@ const MIME_TYPES: Record<string, string> = {
   '.png': 'image/png',
 };
 
+export interface ActiveWorkspaceBundle {
+  store: PersistenceStore;
+  artifacts: ArtifactStore;
+  projectName: string;
+  repoRoot: string;
+  orchestrator?: RicStackOrchestrator;
+  tokenService?: ApprovalTokenService;
+}
+
+export interface ConfigurePortfolioRepoInput {
+  owner: string;
+  repo: string;
+  cloneUrl: string;
+  defaultBranch?: string;
+}
+
 export interface DashboardServerOptions {
   store: PersistenceStore;
   artifacts: ArtifactStore;
   projectName: string;
   repoRoot?: string;
   vault?: CredentialVault;
+  workspaceRegistry?: WorkspaceRegistry;
+  recalledFromPath?: string | null;
+  isFallbackHub?: boolean;
+  switchWorkspace?: (repoRoot: string) => Promise<ActiveWorkspaceBundle>;
+  configurePortfolioRepo?: (input: ConfigurePortfolioRepoInput) => Promise<ActiveWorkspaceBundle>;
+  discoverModels?: (options?: { forceRefresh?: boolean }) => Promise<SystemModelCatalog>;
   eventBus?: OrchestratorEventBus;
   orchestrator?: RicStackOrchestrator;
   rebuildOrchestrator?: () => Promise<RicStackOrchestrator | undefined>;
@@ -63,7 +91,10 @@ export interface DashboardServerOptions {
   port?: number;
   webDir?: string;
   fetchImpl?: typeof fetch;
+  githubApiBaseUrl?: string;
   figmaRestApiBaseUrl?: string;
+  zohoAccountsBaseUrl?: string;
+  zohoMailApiBaseUrl?: string;
 }
 
 export interface RunningDashboard {
@@ -234,11 +265,21 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
   const webDir = options.webDir ?? DEFAULT_WEB_DIR;
   const autoDrive = options.autoDriveOnAction ?? true;
   const vault = options.vault ?? new CredentialVault();
+  const workspaceRegistry = options.workspaceRegistry ?? new WorkspaceRegistry();
   const fetchImpl = options.fetchImpl ?? fetch;
   const oauthManager = new McpOAuthManager({ fetchImpl });
   const githubDeviceFlow = new GitHubDeviceFlowManager({ fetchImpl });
+  const zohoOAuth = new ZohoOAuthManager({ fetchImpl });
+  const modelDiscovery = new SystemModelDiscovery();
 
+  let activeStore: PersistenceStore = options.store;
+  let activeArtifacts: ArtifactStore = options.artifacts;
+  let activeProjectName: string = options.projectName;
+  let activeRepoRoot: string | undefined = options.repoRoot;
+  let activeTokenService: ApprovalTokenService | undefined = options.tokenService;
   let activeOrchestrator: RicStackOrchestrator | undefined = options.orchestrator;
+  let recalledFromPath: string | null = options.recalledFromPath ?? null;
+  let isFallbackHub: boolean = Boolean(options.isFallbackHub);
   let actualPort = port;
   const sseClients = new Set<ServerResponse>();
 
@@ -265,17 +306,32 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
 
   bindEventBus(options.eventBus ?? activeOrchestrator?.eventBus);
 
-  const getTokenService = () => options.tokenService ?? activeOrchestrator?.notifier?.tokenService;
+  const getTokenService = () => activeTokenService ?? activeOrchestrator?.notifier?.tokenService;
 
   const readCurrentConfig = (): RicStackConfig | null => {
-    if (options.repoRoot) {
+    if (activeRepoRoot) {
       try {
-        return loadRepoConfig(options.repoRoot);
+        return loadRepoConfig(activeRepoRoot);
       } catch {
         // fallback below
       }
     }
     return activeOrchestrator?.config ?? null;
+  };
+
+  const buildWorkspacesPayload = () => {
+    const cfg = readCurrentConfig();
+    return {
+      activeRepoRoot: activeRepoRoot ?? null,
+      activeProjectName,
+      activeGitHubFullName:
+        cfg?.github.owner && cfg?.github.repo ? `${cfg.github.owner}/${cfg.github.repo}` : null,
+      recalledFromPath,
+      isFallbackHub,
+      canSwitch: Boolean(options.switchWorkspace),
+      canConfigurePortfolio: Boolean(options.configurePortfolioRepo),
+      recent: workspaceRegistry.listRecent(),
+    };
   };
 
   const buildConnectionsMap = (config: RicStackConfig | null): Record<string, ConnectionSummary> => {
@@ -285,6 +341,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
       { id: 'openai', fallbackEnvVar: 'OPENAI_API_KEY' },
       { id: 'anthropic', fallbackEnvVar: 'ANTHROPIC_API_KEY' },
       { id: 'gemini', fallbackEnvVar: 'GEMINI_API_KEY' },
+      { id: 'zoho-mail' },
       { id: 'mailmoose', fallbackEnvVar: 'MAILMOOSE_API_KEY' },
     ];
     if (config) {
@@ -332,7 +389,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
       envStatus[key] = Boolean(process.env[key] && process.env[key]!.trim().length > 0);
     }
     return {
-      writable: Boolean(options.repoRoot),
+      writable: Boolean(activeRepoRoot),
       config,
       envStatus,
       connections: buildConnectionsMap(config),
@@ -341,6 +398,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
   };
 
   const hotAttachOrchestrator = async (): Promise<void> => {
+    modelDiscovery.clearCache();
     if (options.rebuildOrchestrator) {
       try {
         const rebuilt = await options.rebuildOrchestrator();
@@ -370,7 +428,8 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
   };
 
   const figmaWatcher = new FigmaWatcherService({
-    store: options.store,
+    store: activeStore,
+    getStore: () => activeStore,
     getConfig: readCurrentConfig,
     getFigmaToken: () => oauthManager.ensureFreshToken('figma-mcp', vault, 'FIGMA_ACCESS_TOKEN'),
     getOrchestrator: () => activeOrchestrator,
@@ -380,6 +439,33 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
     restApiBaseUrl: options.figmaRestApiBaseUrl,
   });
   figmaWatcher.start();
+
+  const applySwitchedWorkspace = async (next: ActiveWorkspaceBundle) => {
+    activeStore = next.store;
+    activeArtifacts = next.artifacts;
+    activeProjectName = next.projectName;
+    activeRepoRoot = next.repoRoot;
+    activeTokenService = next.tokenService;
+    activeOrchestrator = next.orchestrator;
+    recalledFromPath = null;
+    isFallbackHub = false;
+
+    bindEventBus(options.eventBus ?? activeOrchestrator?.eventBus);
+    figmaWatcher.reconfigure();
+
+    const cfg = readCurrentConfig();
+    const workspacesPayload = buildWorkspacesPayload();
+    broadcastSse('workspace_switched', workspacesPayload);
+    broadcastSse('auth_updated', {
+      connections: buildConnectionsMap(cfg),
+      interactiveEnabled: Boolean(activeOrchestrator),
+    });
+    if (cfg) {
+      broadcastSse('config_updated', buildConfigPayload(cfg));
+    }
+    broadcastSse('figma_watch_updated', await figmaWatcher.getStatus());
+    return workspacesPayload;
+  };
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', `http://${host}:${port}`);
@@ -391,7 +477,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
       });
-      res.write(`event: connected\ndata: ${JSON.stringify({ project: options.projectName })}\n\n`);
+      res.write(`event: connected\ndata: ${JSON.stringify({ project: activeProjectName })}\n\n`);
       sseClients.add(res);
       req.on('close', () => {
         sseClients.delete(res);
@@ -399,8 +485,128 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
       return;
     }
 
+    if (req.method === 'GET' && pathname === '/api/workspaces') {
+      sendJson(res, 200, buildWorkspacesPayload());
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/models') {
+      try {
+        const forceRefresh =
+          url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
+        const catalog = options.discoverModels
+          ? await options.discoverModels({ forceRefresh })
+          : await modelDiscovery.discover({ vault, fetchImpl, forceRefresh });
+        const cfg = readCurrentConfig();
+        sendJson(res, 200, {
+          ...catalog,
+          preferredModel: cfg?.routing.preferredModel ?? 'auto',
+          fallbackMode: cfg?.routing.fallbackMode ?? 'auto',
+          roleOverrides: cfg?.routing.roleOverrides ?? {},
+        });
+      } catch (err) {
+        sendJson(res, 500, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/workspaces/switch') {
+      if (!options.switchWorkspace) {
+        sendJson(res, 503, { error: 'Live workspace switching is not enabled on this server.' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const targetRoot = typeof body.repoRoot === 'string' ? body.repoRoot.trim() : '';
+        if (!targetRoot) {
+          sendJson(res, 400, { error: 'repoRoot is required.' });
+          return;
+        }
+        const switched = await options.switchWorkspace(targetRoot);
+        const payload = await applySwitchedWorkspace(switched);
+        sendJson(res, 200, { ok: true, ...payload });
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/github/repos') {
+      const token = vault.resolveSecret('github', 'GITHUB_TOKEN');
+      if (!token) {
+        sendJson(res, 401, {
+          error: 'Connect GitHub first to browse and configure repositories from your portfolio.',
+        });
+        return;
+      }
+      try {
+        const cfg = readCurrentConfig();
+        const query = url.searchParams.get('q') ?? undefined;
+        const perPageRaw = Number(url.searchParams.get('per_page') ?? '50');
+        const perPage = Number.isFinite(perPageRaw) ? perPageRaw : 50;
+        const repos = await listGitHubPortfolioRepos(token, {
+          apiBaseUrl: options.githubApiBaseUrl ?? cfg?.github.apiBaseUrl ?? 'https://api.github.com',
+          query,
+          perPage,
+          fetchImpl,
+        });
+        const activeNormalized = activeRepoRoot ? path.resolve(activeRepoRoot).toLowerCase() : null;
+        const enriched = repos.map((repo) => {
+          const fromRegistry = workspaceRegistry.findByGitHubRepo(repo.fullName);
+          const portfolioDir = workspaceRegistry.getPortfolioCloneDir(repo.owner, repo.name);
+          const localPath =
+            fromRegistry?.repoRoot ?? (isRicStackRepo(portfolioDir) ? portfolioDir : null);
+          const isActive = Boolean(
+            localPath && activeNormalized && path.resolve(localPath).toLowerCase() === activeNormalized,
+          );
+          return {
+            ...repo,
+            configured: Boolean(localPath),
+            localPath,
+            isActive,
+          };
+        });
+        sendJson(res, 200, { repos: enriched });
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/github/repos/configure') {
+      if (!options.configurePortfolioRepo) {
+        sendJson(res, 503, { error: 'GitHub portfolio configuration is not enabled on this server.' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const owner = typeof body.owner === 'string' ? body.owner.trim() : '';
+        const repo = typeof body.repo === 'string' ? body.repo.trim() : '';
+        const cloneUrl = typeof body.cloneUrl === 'string' ? body.cloneUrl.trim() : '';
+        const defaultBranch =
+          typeof body.defaultBranch === 'string' && body.defaultBranch.trim()
+            ? body.defaultBranch.trim()
+            : undefined;
+        if (!owner || !repo || !cloneUrl) {
+          sendJson(res, 400, { error: 'owner, repo, and cloneUrl are required.' });
+          return;
+        }
+        const configured = await options.configurePortfolioRepo({
+          owner,
+          repo,
+          cloneUrl,
+          defaultBranch,
+        });
+        const payload = await applySwitchedWorkspace(configured);
+        sendJson(res, 200, { ok: true, ...payload });
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
     if (req.method === 'GET' && pathname === '/api/overview') {
-      const jobs = await options.store.listJobs();
+      const jobs = await activeStore.listJobs();
       const byStage: Record<string, number> = {};
       let totalCostUsd = 0;
       for (const j of jobs) {
@@ -408,7 +614,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
         totalCostUsd += j.costUsd;
       }
       sendJson(res, 200, {
-        projectName: options.projectName,
+        projectName: activeProjectName,
         totalJobs: jobs.length,
         byStage,
         totalCostUsd: Number(totalCostUsd.toFixed(6)),
@@ -418,15 +624,15 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
     }
 
     if (req.method === 'GET' && pathname === '/api/jobs') {
-      const jobs = await options.store.listJobs();
+      const jobs = await activeStore.listJobs();
       sendJson(res, 200, { jobs });
       return;
     }
 
     if (req.method === 'GET' && pathname === '/api/activity') {
       const [events, notifications] = await Promise.all([
-        options.store.listEvents(undefined, 50),
-        options.store.listNotifications(),
+        activeStore.listEvents(undefined, 50),
+        activeStore.listNotifications(),
       ]);
       sendJson(res, 200, { events, notifications });
       return;
@@ -443,7 +649,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
     }
 
     if (req.method === 'PUT' && pathname === '/api/config') {
-      if (!options.repoRoot) {
+      if (!activeRepoRoot) {
         sendJson(res, 503, { error: 'Configuration saving requires repoRoot to be attached.' });
         return;
       }
@@ -535,6 +741,42 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
           }
         }
 
+        let routingChanged = false;
+        if (patch.routing && typeof patch.routing === 'object') {
+          if (patch.routing.fallbackMode === 'auto' || patch.routing.fallbackMode === 'strict') {
+            next.routing.fallbackMode = patch.routing.fallbackMode;
+            routingChanged = true;
+          }
+          if (typeof patch.routing.preferredModel === 'string') {
+            const trimmed = patch.routing.preferredModel.trim();
+            if (trimmed && trimmed !== 'auto') {
+              next.routing.preferredModel = trimmed;
+            } else {
+              delete next.routing.preferredModel;
+            }
+            routingChanged = true;
+          }
+          if (patch.routing.roleOverrides && typeof patch.routing.roleOverrides === 'object') {
+            const cleaned: Record<string, { runtime: string; model: string }> = {};
+            for (const [role, val] of Object.entries(
+              patch.routing.roleOverrides as Record<string, any>,
+            )) {
+              if (val && typeof val.model === 'string' && val.model.trim()) {
+                cleaned[role] = {
+                  runtime: typeof val.runtime === 'string' && val.runtime.trim() ? val.runtime.trim() : 'native',
+                  model: val.model.trim(),
+                };
+              }
+            }
+            if (Object.keys(cleaned).length > 0) {
+              next.routing.roleOverrides = cleaned;
+            } else {
+              delete next.routing.roleOverrides;
+            }
+            routingChanged = true;
+          }
+        }
+
         if (patch.github && typeof patch.github === 'object') {
           if (typeof patch.github.owner === 'string') {
             if (patch.github.owner.trim()) next.github.owner = patch.github.owner.trim();
@@ -555,8 +797,17 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
           }
           if (patch.notifications.email && typeof patch.notifications.email === 'object') {
             const em = patch.notifications.email;
-            if (em.provider === 'mailmoose' || em.provider === 'none') {
+            if (em.provider === 'mailmoose' || em.provider === 'zoho' || em.provider === 'none') {
               next.notifications.email.provider = em.provider;
+            }
+            if (
+              em.zohoRegion === 'com' ||
+              em.zohoRegion === 'eu' ||
+              em.zohoRegion === 'in' ||
+              em.zohoRegion === 'com.au' ||
+              em.zohoRegion === 'jp'
+            ) {
+              next.notifications.email.zohoRegion = em.zohoRegion;
             }
             if (typeof em.from === 'string') {
               if (em.from.trim()) next.notifications.email.from = em.from.trim();
@@ -570,12 +821,23 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
           }
         }
 
-        const saved = saveRepoConfig(options.repoRoot, next);
+        const saved = saveRepoConfig(activeRepoRoot, next);
         if (activeOrchestrator) {
           Object.assign(activeOrchestrator.config, saved);
         }
-        if (!activeOrchestrator && options.rebuildOrchestrator) {
+        if ((!activeOrchestrator || routingChanged) && options.rebuildOrchestrator) {
           await hotAttachOrchestrator();
+        }
+        if (!isFallbackHub) {
+          try {
+            workspaceRegistry.recordOpened(activeRepoRoot, {
+              name: saved.project.name,
+              ...(saved.github.owner ? { githubOwner: saved.github.owner } : {}),
+              ...(saved.github.repo ? { githubRepo: saved.github.repo } : {}),
+            });
+          } catch {
+            // ignore registry write failure
+          }
         }
         figmaWatcher.reconfigure();
         const payload = buildConfigPayload(saved);
@@ -869,6 +1131,116 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
       return;
     }
 
+    if (req.method === 'POST' && pathname === '/api/auth/zoho/start') {
+      try {
+        const body = await readJsonBody(req);
+        const cfg = readCurrentConfig();
+        const region = (
+          ['com', 'eu', 'in', 'com.au', 'jp'].includes(String(body.region ?? ''))
+            ? String(body.region)
+            : cfg?.notifications.email.zohoRegion ?? 'com'
+        ) as ZohoRegion;
+        const clientId =
+          (typeof body.clientId === 'string' && body.clientId.trim()) ||
+          process.env.RICSTACK_ZOHO_CLIENT_ID?.trim() ||
+          '';
+        const clientSecret =
+          (typeof body.clientSecret === 'string' && body.clientSecret.trim()) ||
+          process.env.RICSTACK_ZOHO_CLIENT_SECRET?.trim() ||
+          '';
+        const originHost = req.headers.host || `${host}:${actualPort}`;
+        const redirectUri = `http://${originHost}/api/auth/zoho/callback`;
+        const started = zohoOAuth.startFlow({
+          region,
+          clientId,
+          clientSecret,
+          redirectUri,
+          accountsBaseUrl: options.zohoAccountsBaseUrl,
+          mailApiBaseUrl: options.zohoMailApiBaseUrl,
+        });
+        sendJson(res, 200, started);
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/auth/zoho/callback') {
+      try {
+        const completed = await zohoOAuth.completeCallback(
+          {
+            code: url.searchParams.get('code'),
+            state: url.searchParams.get('state'),
+            error: url.searchParams.get('error'),
+            errorDescription: url.searchParams.get('error_description'),
+          },
+          vault,
+        );
+        await hotAttachOrchestrator();
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          renderOAuthCallbackHtml({
+            ok: true,
+            connectionId: 'zoho-mail',
+            title: 'Zoho Mail Connected',
+            message: `Authorized ${completed.primaryEmailAddress} via Zoho OAuth 2.0 (zero password stored). You can return to RicStack.`,
+          }),
+        );
+      } catch (err) {
+        res.writeHead(400, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          renderOAuthCallbackHtml({
+            ok: false,
+            title: 'Zoho Mail Authorization Failed',
+            message: (err as Error).message,
+          }),
+        );
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/zoho/test') {
+      try {
+        const body = await readJsonBody(req);
+        const cfg = readCurrentConfig();
+        const record = vault.get('zoho-mail');
+        if (!record) {
+          sendJson(res, 400, { error: 'Zoho Mail is not connected yet.' });
+          return;
+        }
+        const to =
+          (typeof body.to === 'string' && body.to.trim()) ||
+          cfg?.notifications.email.defaultRecipients[0] ||
+          record.accountLabel ||
+          '';
+        if (!to) {
+          sendJson(res, 400, { error: 'Recipient email address is required.' });
+          return;
+        }
+        const gw = new ZohoMailEmailGateway({
+          vault,
+          region: cfg?.notifications.email.zohoRegion ?? 'com',
+          mailApiBaseUrl: options.zohoMailApiBaseUrl,
+          fetchImpl,
+        });
+        const sent = await gw.send({
+          to,
+          subject: `[RicStack] Zoho Mail OAuth Connected (${activeProjectName})`,
+          html: `<p>Your <strong>RicStack AI Software Factory</strong> is now connected to Zoho Mail via OAuth 2.0 (no password stored).</p><p>Approval links and job updates for <code>${escapeHtml(activeProjectName)}</code> will be delivered cleanly from your Zoho account.</p>`,
+        });
+        sendJson(res, 200, { ok: true, to, messageId: sent.messageId });
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
     if (req.method === 'POST' && pathname === '/api/mcp/test') {
       try {
         const body = await readJsonBody(req);
@@ -967,12 +1339,12 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
           });
           return;
         }
-        const job = await options.store.getJob(verified.record.jobId);
+        const job = await activeStore.getJob(verified.record.jobId);
         if (!job) {
           sendJson(res, 404, { valid: false, reason: 'job_not_found' });
           return;
         }
-        const artifacts = options.artifacts.listArtifacts(job.id);
+        const artifacts = activeArtifacts.listArtifacts(job.id);
         sendJson(res, 200, {
           valid: true,
           checkpoint: verified.record.checkpoint,
@@ -1058,7 +1430,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
       const jobId = decodeURIComponent(rawArtifactMatch[1]!);
       const artifactPath = decodeURIComponent(rawArtifactMatch[2]!);
       try {
-        const buf = options.artifacts.readBinary(jobId, artifactPath);
+        const buf = activeArtifacts.readBinary(jobId, artifactPath);
         if (buf === null) {
           sendJson(res, 404, { error: 'Artifact not found' });
           return;
@@ -1081,7 +1453,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
       const jobId = decodeURIComponent(artifactMatch[1]!);
       const artifactPath = decodeURIComponent(artifactMatch[2]!);
       try {
-        const content = options.artifacts.readText(jobId, artifactPath);
+        const content = activeArtifacts.readText(jobId, artifactPath);
         if (content === null) {
           sendJson(res, 404, { error: 'Artifact not found' });
           return;
@@ -1096,7 +1468,7 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
     const diffMatch = /^\/api\/jobs\/([^/]+)\/diff$/.exec(pathname);
     if (req.method === 'GET' && diffMatch) {
       const jobId = decodeURIComponent(diffMatch[1]!);
-      const job = await options.store.getJob(jobId);
+      const job = await activeStore.getJob(jobId);
       if (!job) {
         sendJson(res, 404, { error: 'Job not found' });
         return;
@@ -1141,22 +1513,75 @@ export async function startDashboardServer(options: DashboardServerOptions): Pro
     }
 
     const jobMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
+    if (req.method === 'DELETE' && jobMatch) {
+      const jobId = decodeURIComponent(jobMatch[1]!);
+      try {
+        const deleted = await activeStore.deleteJob(jobId);
+        if (!deleted) {
+          sendJson(res, 404, { error: 'Job not found' });
+          return;
+        }
+
+        let artifactsRemoved = false;
+        try {
+          artifactsRemoved = activeArtifacts.deleteJobArtifacts(deleted.id);
+        } catch {
+          // Ignore artifact cleanup error if already gone
+        }
+
+        let worktreeCleaned = false;
+        if (activeRepoRoot) {
+          try {
+            const cfg = readCurrentConfig();
+            const baseBranch = cfg?.git.baseBranch ?? 'main';
+            const branchPrefix = cfg?.git.branchPrefix ?? 'ricstack/';
+            const safeBranch =
+              deleted.branch &&
+              deleted.branch !== baseBranch &&
+              deleted.branch !== 'main' &&
+              deleted.branch !== 'master' &&
+              deleted.branch.startsWith(branchPrefix)
+                ? deleted.branch
+                : undefined;
+            if (deleted.worktreePath && fs.existsSync(deleted.worktreePath)) {
+              const git = new GitManager(activeRepoRoot);
+              await git.removeWorktree(deleted.worktreePath, safeBranch);
+              worktreeCleaned = true;
+            }
+          } catch {
+            // Never fail job deletion if git worktree cleanup fails
+          }
+        }
+
+        broadcastSse('job_deleted', { jobId: deleted.id });
+        sendJson(res, 200, {
+          ok: true,
+          deleted,
+          artifactsRemoved,
+          worktreeCleaned,
+        });
+      } catch (err) {
+        sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
     if (req.method === 'GET' && jobMatch) {
       const jobId = decodeURIComponent(jobMatch[1]!);
-      const job = await options.store.getJob(jobId);
+      const job = await activeStore.getJob(jobId);
       if (!job) {
         sendJson(res, 404, { error: 'Job not found' });
         return;
       }
       const [rounds, reviews, usage, events, notifications] = await Promise.all([
-        options.store.listRounds(job.id),
-        options.store.listReviews(job.id),
-        options.store.listUsage(job.id),
-        options.store.listEvents(job.id, 100),
-        options.store.listNotifications(job.id),
+        activeStore.listRounds(job.id),
+        activeStore.listReviews(job.id),
+        activeStore.listUsage(job.id),
+        activeStore.listEvents(job.id, 100),
+        activeStore.listNotifications(job.id),
       ]);
-      const artifacts = options.artifacts.listArtifacts(job.id);
-      const structured = buildStructuredArtifacts(options.artifacts, job.id, artifacts);
+      const artifacts = activeArtifacts.listArtifacts(job.id);
+      const structured = buildStructuredArtifacts(activeArtifacts, job.id, artifacts);
       sendJson(res, 200, { job, rounds, reviews, usage, events, notifications, artifacts, structured });
       return;
     }

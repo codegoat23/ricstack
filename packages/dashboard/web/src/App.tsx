@@ -31,6 +31,8 @@ import {
   type JobSummary,
   type NotificationItem,
   type OverviewResponse,
+  type SystemModelsResponse,
+  type WorkspacesResponse,
 } from '@/lib/types';
 import { formatCurrency } from '@/lib/utils';
 
@@ -46,6 +48,9 @@ export function App() {
   const [viewMode, setViewMode] = React.useState<'workbench' | 'board'>('workbench');
   const [activeTab, setActiveTab] = React.useState<OperationsTab>('overview');
   const [overview, setOverview] = React.useState<OverviewResponse | null>(null);
+  const [workspaces, setWorkspaces] = React.useState<WorkspacesResponse | null>(null);
+  const [modelsCatalog, setModelsCatalog] = React.useState<SystemModelsResponse | null>(null);
+  const [modelsRefreshing, setModelsRefreshing] = React.useState(false);
   const [configData, setConfigData] = React.useState<DashboardConfigResponse | null>(null);
   const [figmaWatch, setFigmaWatch] = React.useState<FigmaWatchStatusResponse | null>(null);
   const [figmaWatchBusy, setFigmaWatchBusy] = React.useState(false);
@@ -62,6 +67,7 @@ export function App() {
   }>({ events: [], notifications: [] });
   const [actionBusy, setActionBusy] = React.useState(false);
   const jobStagesRef = React.useRef<Map<string, string>>(new Map());
+  const recalledToastShownRef = React.useRef(false);
 
   React.useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -82,7 +88,9 @@ export function App() {
         }
       }
       setActivity(act);
-      setSelectedId((prev) => prev ?? list.jobs[0]?.id ?? null);
+      setSelectedId((prev) =>
+        prev && list.jobs.some((j) => j.id === prev) ? prev : list.jobs[0]?.id ?? null,
+      );
     } catch {
       // Handled gracefully while reconnecting
     }
@@ -115,10 +123,83 @@ export function App() {
     }
   }, []);
 
+  const refreshModels = React.useCallback(async (force = false) => {
+    setModelsRefreshing(true);
+    try {
+      const res = await api.getModels(force);
+      setModelsCatalog(res);
+      return res;
+    } catch {
+      return null;
+    } finally {
+      setModelsRefreshing(false);
+    }
+  }, []);
+
+  const refreshWorkspaces = React.useCallback(async () => {
+    try {
+      const ws = await api.getWorkspaces();
+      setWorkspaces(ws);
+      if (!recalledToastShownRef.current) {
+        if (ws.recalledFromPath) {
+          recalledToastShownRef.current = true;
+          notify.info(
+            `Recalled ${ws.activeProjectName}`,
+            `No RicStack repo in "${ws.recalledFromPath}" — restored your last workspace.`,
+          );
+        } else if (ws.isFallbackHub) {
+          recalledToastShownRef.current = true;
+          notify.info(
+            'Portfolio Hub ready',
+            'Open the GitHub panel on the left to configure a repository from your GitHub portfolio.',
+          );
+        }
+      }
+    } catch {
+      // Optional
+    }
+  }, []);
+
+  const handleWorkspaceSwitched = React.useCallback(
+    async (next: WorkspacesResponse) => {
+      setWorkspaces(next);
+      jobStagesRef.current.clear();
+      setSelectedId(null);
+      setDetail(null);
+      await Promise.all([refreshList(), refreshConfig(), refreshFigmaWatch(), refreshModels()]);
+    },
+    [refreshList, refreshConfig, refreshFigmaWatch, refreshModels],
+  );
+
+  const handleSwitchWorkspace = React.useCallback(
+    async (repoRoot: string) => {
+      const res = await api.switchWorkspace(repoRoot);
+      await handleWorkspaceSwitched(res);
+      notify.success('Switched workspace', `${res.activeProjectName} is now active.`);
+      return res;
+    },
+    [handleWorkspaceSwitched],
+  );
+
+  const handleConfigurePortfolioRepo = React.useCallback(
+    async (payload: { owner: string; repo: string; cloneUrl: string; defaultBranch?: string }) => {
+      const res = await api.configureGitHubRepo(payload);
+      await handleWorkspaceSwitched(res);
+      notify.success(
+        'Repository configured',
+        `${payload.owner}/${payload.repo} is ready and active in RicStack.`,
+      );
+      return res;
+    },
+    [handleWorkspaceSwitched],
+  );
+
   React.useEffect(() => {
     void refreshList();
     void refreshConfig();
     void refreshFigmaWatch();
+    void refreshWorkspaces();
+    void refreshModels();
     const es = new EventSource('/api/events');
     es.addEventListener('connected', () => setConnected(true));
     es.addEventListener('job_updated', (ev) => {
@@ -155,13 +236,27 @@ export function App() {
       void refreshList();
     });
     es.addEventListener('job_event', () => void refreshList());
+    es.addEventListener('job_deleted', () => void refreshList());
     es.addEventListener('config_updated', () => {
       void refreshConfig();
       void refreshFigmaWatch();
+      void refreshModels();
     });
     es.addEventListener('auth_updated', () => {
       void refreshConfig();
       void refreshList();
+      void refreshWorkspaces();
+      void refreshModels(true);
+    });
+    es.addEventListener('workspace_switched', (ev) => {
+      try {
+        const next = JSON.parse((ev as MessageEvent).data) as WorkspacesResponse;
+        void handleWorkspaceSwitched(next);
+      } catch {
+        void refreshWorkspaces();
+        void refreshList();
+        void refreshConfig();
+      }
     });
     es.addEventListener('figma_watch_updated', () => void refreshFigmaWatch());
     es.addEventListener('figma_change_detected', (ev) => {
@@ -186,7 +281,14 @@ export function App() {
     });
     es.onerror = () => setConnected(false);
     return () => es.close();
-  }, [refreshList, refreshConfig, refreshFigmaWatch]);
+  }, [
+    refreshList,
+    refreshConfig,
+    refreshFigmaWatch,
+    refreshWorkspaces,
+    refreshModels,
+    handleWorkspaceSwitched,
+  ]);
 
   React.useEffect(() => {
     if (!selectedId) {
@@ -256,6 +358,26 @@ export function App() {
       setActionBusy(false);
     }
   }, []);
+
+  const handleDeleteJob = React.useCallback(
+    async (jobId: string) => {
+      try {
+        const res = await api.deleteJob(jobId);
+        jobStagesRef.current.delete(jobId);
+        setSelectedId((prev) => (prev === jobId ? null : prev));
+        setDetail((prev) => (prev?.job.id === jobId ? null : prev));
+        notify.success(
+          'Job removed',
+          `Deleted ${res.deleted.id} (${res.deleted.issueTitle}).`,
+        );
+        await refreshList();
+      } catch (err) {
+        notify.error('Failed to remove job', (err as Error).message);
+        throw err;
+      }
+    },
+    [refreshList],
+  );
 
   const overviewStats = React.useMemo(() => {
     if (!detail) return null;
@@ -477,18 +599,25 @@ export function App() {
                 {activeTab === 'providers' && (
                   <OperationsProvidersTab
                     configData={configData}
+                    modelsCatalog={modelsCatalog}
                     detail={detail}
                     onOpenAuth={setAuthTarget}
+                    onRefreshModels={() => void refreshModels(true)}
                   />
                 )}
               </div>
             </div>
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-              <div className="text-sm font-medium text-foreground">No factory job selected</div>
+              <div className="text-sm font-medium text-foreground">
+                {workspaces?.isFallbackHub
+                  ? 'Select a repository from your GitHub portfolio'
+                  : 'No factory job selected'}
+              </div>
               <p className="max-w-md text-xs text-muted-foreground">
-                Open the Factory Queue drawer on the top right to pick a job, or launch a new
-                autonomous build from an Application Idea + Figma Design URL.
+                {workspaces?.isFallbackHub
+                  ? 'No local RicStack repository was found in the current folder. Open the GitHub panel on the top left to connect GitHub and configure any repository from your portfolio.'
+                  : 'Open the Factory Queue drawer on the top right to pick a job, or launch a new autonomous build from an Application Idea + Figma Design URL.'}
               </p>
               <div className="mt-1 flex items-center gap-2">
                 <Button
@@ -512,11 +641,20 @@ export function App() {
 
       <ConfigSidebar
         configData={configData}
+        workspaces={workspaces}
+        modelsCatalog={modelsCatalog}
+        modelsRefreshing={modelsRefreshing}
         figmaWatch={figmaWatch}
         figmaWatchBusy={figmaWatchBusy}
         interactiveEnabled={Boolean(overview?.interactiveEnabled)}
-        onConfigSaved={setConfigData}
+        onConfigSaved={(next) => {
+          setConfigData(next);
+          void refreshModels();
+        }}
         onOpenAuth={setAuthTarget}
+        onRefreshModels={refreshModels}
+        onSwitchWorkspace={handleSwitchWorkspace}
+        onConfigurePortfolioRepo={handleConfigurePortfolioRepo}
         onCheckFigmaWatch={handleCheckFigmaWatch}
         onApproveFigmaProposal={handleApproveFigmaProposal}
         onDismissFigmaProposal={handleDismissFigmaProposal}
@@ -542,6 +680,7 @@ export function App() {
           setSelectedId(id);
           setViewMode('workbench');
         }}
+        onDeleteJob={handleDeleteJob}
         events={activity.events}
         notifications={activity.notifications}
         figmaProposals={pendingFigmaProposals}

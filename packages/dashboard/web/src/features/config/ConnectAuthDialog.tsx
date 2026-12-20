@@ -19,7 +19,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
+import { Input, Select } from '@/components/ui/input';
 import { ApiError, api } from '@/lib/api';
 import { notify } from '@/lib/toast';
 import type { ConnectionSummary, GitHubDeviceStartResponse } from '@/lib/types';
@@ -28,7 +28,7 @@ import { cn } from '@/lib/utils';
 export interface AuthTarget {
   connectionId: string;
   title: string;
-  kind: 'mcp' | 'figma' | 'github' | 'openai' | 'anthropic' | 'gemini' | 'mailmoose';
+  kind: 'mcp' | 'figma' | 'github' | 'openai' | 'anthropic' | 'gemini' | 'zoho-mail' | 'mailmoose';
   mcpUrl?: string;
   summary?: ConnectionSummary;
 }
@@ -39,10 +39,11 @@ export interface ConnectAuthDialogProps {
   onAuthenticated: () => void;
 }
 
-type AuthTab = 'oauth' | 'device' | 'token';
+type AuthTab = 'oauth' | 'device' | 'zoho' | 'token';
 
 function defaultTabFor(target: AuthTarget | null): AuthTab {
   if (!target) return 'token';
+  if (target.kind === 'zoho-mail') return 'zoho';
   if (target.kind === 'mcp' || target.kind === 'figma') {
     return target.mcpUrl?.startsWith('http') ? 'oauth' : 'token';
   }
@@ -129,6 +130,11 @@ export function ConnectAuthDialog({
   const [ghClientId, setGhClientId] = React.useState('');
   const [deviceFlow, setDeviceFlow] = React.useState<GitHubDeviceStartResponse | null>(null);
   const [copiedCode, setCopiedCode] = React.useState(false);
+
+  const [zohoRegion, setZohoRegion] = React.useState<'com' | 'eu' | 'in' | 'com.au' | 'jp'>('com');
+  const [zohoClientId, setZohoClientId] = React.useState('');
+  const [zohoClientSecret, setZohoClientSecret] = React.useState('');
+  const [testingZohoEmail, setTestingZohoEmail] = React.useState(false);
 
   const [busy, setBusy] = React.useState(false);
   const [waitingOAuth, setWaitingOAuth] = React.useState(false);
@@ -261,6 +267,51 @@ export function ConnectAuthDialog({
     }
   };
 
+  const handleStartZohoOAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const started = await api.startZohoOAuth({
+        region: zohoRegion,
+        clientId: zohoClientId.trim(),
+        clientSecret: zohoClientSecret.trim(),
+      });
+      setWaitingOAuth(true);
+      const popup = window.open(
+        started.authorizationUrl,
+        'ricstack_zoho_oauth',
+        'width=540,height=680,noopener=no',
+      );
+      if (!popup) {
+        window.open(started.authorizationUrl, '_blank');
+      }
+    } catch (err) {
+      const msg = (err as Error).message;
+      setError(msg);
+      notify.error('Zoho OAuth failed to start', msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTestZohoEmail = async () => {
+    setTestingZohoEmail(true);
+    setError(null);
+    try {
+      const res = await api.sendZohoTestEmail();
+      setSuccessMsg(`Test email sent to ${res.to} via Zoho Mail OAuth.`);
+      notify.success('Test email sent', `Delivered to ${res.to} via Zoho Mail.`);
+    } catch (err) {
+      const msg = (err as Error).message;
+      setError(msg);
+      notify.error('Test email failed', msg);
+    } finally {
+      setTestingZohoEmail(false);
+    }
+  };
+
   const handleStartDeviceFlow = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -361,16 +412,29 @@ export function ConnectAuthDialog({
               </div>
             </div>
             {summary.source === 'vault' && (
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                disabled={busy}
-                onClick={() => void handleDisconnect()}
-              >
-                <Trash className="h-3 w-3" />
-                Disconnect
-              </Button>
+              <div className="flex items-center gap-1.5">
+                {target.kind === 'zoho-mail' && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={busy || testingZohoEmail}
+                    onClick={() => void handleTestZohoEmail()}
+                  >
+                    {testingZohoEmail ? 'Sending...' : 'Test Email'}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => void handleDisconnect()}
+                >
+                  <Trash className="h-3 w-3" />
+                  Disconnect
+                </Button>
+              </div>
             )}
           </div>
         )}
@@ -428,6 +492,125 @@ export function ConnectAuthDialog({
               Access Token
             </button>
           </div>
+        )}
+
+        {/* TAB: ZOHO MAIL OAUTH 2.0 (ZERO PASSWORD) */}
+        {tab === 'zoho' && target.kind === 'zoho-mail' && (
+          <form onSubmit={(e) => void handleStartZohoOAuth(e)} className="space-y-3 text-xs">
+            <div className="rounded-lg border border-border bg-surface/60 p-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">Zoho Mail OAuth 2.0</span>
+                <Badge variant="outline" className="font-mono text-[10px]">
+                  Zero Password
+                </Badge>
+              </div>
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                Sign in directly on Zoho with least-privilege send-only scopes (
+                <code className="font-mono text-[10px]">ZohoMail.accounts.READ</code>,{' '}
+                <code className="font-mono text-[10px]">ZohoMail.messages.CREATE</code>). RicStack
+                never asks for your Zoho password and cannot read your inbox.
+              </p>
+              <div className="flex items-center justify-between gap-2 rounded-md border border-border/80 bg-background px-2.5 py-1.5">
+                <span className="truncate font-mono text-[10px] text-muted-foreground">
+                  {`${window.location.origin}/api/auth/zoho/callback`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const uri = `${window.location.origin}/api/auth/zoho/callback`;
+                    void navigator.clipboard?.writeText(uri);
+                    notify.info('Redirect URI copied', uri);
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-foreground hover:underline cursor-pointer"
+                >
+                  <Copy className="h-3 w-3" />
+                  Copy URI
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-foreground">Zoho Region</label>
+                <Select
+                  value={zohoRegion}
+                  onChange={(e) =>
+                    setZohoRegion(e.target.value as 'com' | 'eu' | 'in' | 'com.au' | 'jp')
+                  }
+                >
+                  <option value="com">United States (zoho.com)</option>
+                  <option value="eu">Europe (zoho.eu)</option>
+                  <option value="in">India (zoho.in)</option>
+                  <option value="com.au">Australia (zoho.com.au)</option>
+                  <option value="jp">Japan (zoho.jp)</option>
+                </Select>
+              </div>
+              <div className="flex items-end pb-1.5">
+                <a
+                  href={`https://api-console.zoho.${zohoRegion}/`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                >
+                  Create Server-based App in Zoho Console
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-foreground">Client ID</label>
+                <Input
+                  required
+                  placeholder="1000.XXXX..."
+                  value={zohoClientId}
+                  onChange={(e) => setZohoClientId(e.target.value)}
+                  className="font-mono text-[11px]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-foreground">Client Secret</label>
+                <Input
+                  type="password"
+                  required
+                  placeholder="Client secret"
+                  value={zohoClientSecret}
+                  onChange={(e) => setZohoClientSecret(e.target.value)}
+                  className="font-mono text-[11px]"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="inline-flex items-center gap-1 text-[10px] text-muted-foreground">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                Auto-refreshing OAuth vault
+              </span>
+              <div className="flex items-center gap-2">
+                <Button type="button" size="sm" variant="ghost" onClick={onClose}>
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={busy || waitingOAuth || !zohoClientId.trim() || !zohoClientSecret.trim()}
+                >
+                  {waitingOAuth ? (
+                    <>
+                      <AgentOrb state="connecting" orbSize={20} active />
+                      Waiting for Zoho...
+                    </>
+                  ) : (
+                    <>
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      Sign in with Zoho
+                    </>
+                  )}
+                </Button>
+              </div>
+            </div>
+          </form>
         )}
 
         {/* TAB: OAUTH 2.1 + PKCE + DCR */}

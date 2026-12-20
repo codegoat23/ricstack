@@ -4,6 +4,7 @@ import {
   DEFAULT_CONFIG_PATH,
   parseAndValidateConfig,
   serializeConfigYaml,
+  WorkspaceRegistry,
   type CheckCommandConfig,
 } from '@ricstack/core';
 import { GitManager } from '@ricstack/execution';
@@ -93,6 +94,11 @@ export interface InitProjectOptions {
   force?: boolean;
   createLabels?: boolean;
   githubToken?: string;
+  githubOwner?: string;
+  githubRepo?: string;
+  defaultBranch?: string;
+  recordInRegistry?: boolean;
+  registry?: WorkspaceRegistry;
 }
 
 export interface InitProjectResult {
@@ -113,9 +119,9 @@ export async function initProject(options: InitProjectOptions): Promise<InitProj
   }
 
   const git = new GitManager(repoRoot);
-  let baseBranch = 'main';
-  let owner: string | undefined;
-  let repo: string | undefined;
+  let baseBranch = options.defaultBranch || 'main';
+  let owner: string | undefined = options.githubOwner;
+  let repo: string | undefined = options.githubRepo;
 
   try {
     const current = await git.getCurrentBranch();
@@ -124,8 +130,8 @@ export async function initProject(options: InitProjectOptions): Promise<InitProj
     if (remoteUrl) {
       const parsed = parseGitHubRemoteUrl(remoteUrl);
       if (parsed) {
-        owner = parsed.owner;
-        repo = parsed.repo;
+        owner = owner ?? parsed.owner;
+        repo = repo ?? parsed.repo;
       }
     }
   } catch {
@@ -261,6 +267,19 @@ export async function initProject(options: InitProjectOptions): Promise<InitProj
     const gh = new RestGitHubGateway({ owner, repo, token: options.githubToken });
     await gh.ensureLabels(DEFAULT_RICSTACK_LABELS);
     labelsCreated = true;
+  }
+
+  if (options.recordInRegistry !== false) {
+    try {
+      const registry = options.registry ?? new WorkspaceRegistry();
+      registry.recordOpened(repoRoot, {
+        name: projectName,
+        ...(owner ? { githubOwner: owner } : {}),
+        ...(repo ? { githubRepo: repo } : {}),
+      });
+    } catch {
+      // Never fail init if user-global registry cannot be updated
+    }
   }
 
   return {

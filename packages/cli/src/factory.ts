@@ -1,8 +1,14 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   CredentialVault,
+  DEFAULT_CONFIG_PATH,
   loadRepoConfig,
+  parseAndValidateConfig,
   SecretRedactor,
+  serializeConfigYaml,
+  WorkspaceRegistry,
+  type ResolvedWorkspaceTarget,
   type RicStackConfig,
 } from '@ricstack/core';
 import { GateRunner, GitManager } from '@ricstack/execution';
@@ -12,6 +18,7 @@ import {
   ApprovalTokenService,
   FactoryNotifier,
   MailMooseEmailGateway,
+  ZohoMailEmailGateway,
   type EmailGateway,
 } from '@ricstack/notifications';
 import { RicStackOrchestrator } from '@ricstack/orchestrator';
@@ -23,7 +30,18 @@ import {
   OpenAIProvider,
   ProviderRegistry,
 } from '@ricstack/providers';
-import { McpToolBridge, MockRuntime, NativeToolRuntime, RuntimeRegistry } from '@ricstack/runtimes';
+import {
+  AntigravityCliRuntime,
+  ClaudeCliRuntime,
+  CodexCliRuntime,
+  GeminiCliRuntime,
+  McpToolBridge,
+  MockRuntime,
+  NativeToolRuntime,
+  resolveEffectiveAgentTarget,
+  RuntimeRegistry,
+  SystemModelDiscovery,
+} from '@ricstack/runtimes';
 
 export interface OpenedWorkspace {
   repoRoot: string;
@@ -36,13 +54,109 @@ export interface OpenedWorkspace {
   notifier: FactoryNotifier;
 }
 
+export function ensureFallbackHubWorkspace(hubDir: string): string {
+  const resolved = path.resolve(hubDir);
+  const configPath = path.resolve(resolved, DEFAULT_CONFIG_PATH);
+  if (fs.existsSync(configPath)) {
+    return resolved;
+  }
+
+  const rawConfig: Record<string, unknown> = {
+    version: 1,
+    project: {
+      name: 'portfolio-hub',
+      description: 'RicStack Portfolio Hub — select or configure a GitHub repository to start building.',
+      stack: {
+        languages: [],
+        frameworks: [],
+        structure: [],
+      },
+    },
+    git: {
+      baseBranch: 'main',
+      remote: 'origin',
+      branchPrefix: 'ricstack/',
+      mergeMethod: 'squash',
+      deleteBranchOnMerge: true,
+    },
+    github: {
+      labels: {
+        queue: 'factory',
+        needsInfo: 'factory:needs-info',
+        needsHuman: 'factory:needs-human',
+      },
+    },
+    workflow: {
+      concurrency: 2,
+      maxRounds: 3,
+      autoMergeApproved: false,
+      enableArchitectStage: true,
+      approvalCheckpoints: {
+        afterArchitecture: true,
+        onEscalation: true,
+        beforeDelivery: true,
+      },
+    },
+    figma: {
+      enabled: true,
+      transport: 'http',
+      mcpUrl: 'http://127.0.0.1:3845/mcp',
+    },
+    notifications: {
+      publicBaseUrl: 'http://127.0.0.1:4173',
+      approvalTokenTtlHours: 72,
+      email: {
+        provider: 'none',
+        defaultRecipients: [],
+        confirmNewRecipient: true,
+      },
+    },
+    checks: {
+      gate: [{ name: 'ready', command: 'node -e "process.exit(0)"' }],
+    },
+    protectedPaths: ['.ricstack/config.yaml'],
+    routing: {
+      defaults: {
+        intake: { runtime: 'native', model: 'openai:gpt-4.1' },
+        spec: { runtime: 'native', model: 'openai:gpt-4.1' },
+        builder: { runtime: 'native', model: 'openai:gpt-4.1' },
+        approver: { runtime: 'native', model: 'openai:gpt-4.1' },
+      },
+      reviewersByRisk: {
+        low: { code: { runtime: 'native', model: 'openai:gpt-4.1-mini' } },
+        medium: { code: { runtime: 'native', model: 'openai:gpt-4.1' } },
+        high: { code: { runtime: 'native', model: 'openai:gpt-4.1' } },
+      },
+      reviewersBySurface: {},
+    },
+  };
+
+  const yamlText = serializeConfigYaml(rawConfig);
+  parseAndValidateConfig(yamlText);
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  fs.writeFileSync(configPath, yamlText, 'utf8');
+  return resolved;
+}
+
 export async function openRicStackWorkspace(
   repoRoot: string,
-  options: { vault?: CredentialVault } = {},
+  options: { vault?: CredentialVault; registry?: WorkspaceRegistry; recordRecent?: boolean } = {},
 ): Promise<OpenedWorkspace> {
   const resolved = path.resolve(repoRoot);
   const config = loadRepoConfig(resolved);
   const vault = options.vault ?? new CredentialVault();
+  const registry = options.registry ?? new WorkspaceRegistry();
+  if (options.recordRecent !== false) {
+    try {
+      registry.recordOpened(resolved, {
+        name: config.project.name,
+        ...(config.github.owner ? { githubOwner: config.github.owner } : {}),
+        ...(config.github.repo ? { githubRepo: config.github.repo } : {}),
+      });
+    } catch {
+      // Never block opening a workspace if registry write fails
+    }
+  }
   const redactor = new SecretRedactor([
     process.env.GITHUB_TOKEN ?? '',
     process.env.OPENAI_API_KEY ?? '',
@@ -58,16 +172,25 @@ export async function openRicStackWorkspace(
   const tokenService = new ApprovalTokenService(store);
 
   let emailGateway: EmailGateway | null = null;
-  const mailmooseKey = vault.resolveSecret('mailmoose', 'MAILMOOSE_API_KEY');
-  const mailmooseFrom = process.env.MAILMOOSE_FROM ?? config.notifications.email.from;
-  if (config.notifications.email.provider === 'mailmoose' && mailmooseKey && mailmooseFrom) {
-    emailGateway = new MailMooseEmailGateway({
-      apiKey: mailmooseKey,
-      from: mailmooseFrom,
-      apiBaseUrl: config.notifications.email.apiBaseUrl,
-      confirmNewRecipient: config.notifications.email.confirmNewRecipient,
+  if (config.notifications.email.provider === 'zoho' && vault.get('zoho-mail')) {
+    emailGateway = new ZohoMailEmailGateway({
+      vault,
+      from: config.notifications.email.from,
+      region: config.notifications.email.zohoRegion,
       redactor,
     });
+  } else {
+    const mailmooseKey = vault.resolveSecret('mailmoose', 'MAILMOOSE_API_KEY');
+    const mailmooseFrom = process.env.MAILMOOSE_FROM ?? config.notifications.email.from;
+    if (config.notifications.email.provider === 'mailmoose' && mailmooseKey && mailmooseFrom) {
+      emailGateway = new MailMooseEmailGateway({
+        apiKey: mailmooseKey,
+        from: mailmooseFrom,
+        apiBaseUrl: config.notifications.email.apiBaseUrl,
+        confirmNewRecipient: config.notifications.email.confirmNewRecipient,
+        redactor,
+      });
+    }
   }
 
   const notifier = new FactoryNotifier({
@@ -79,6 +202,29 @@ export async function openRicStackWorkspace(
   });
 
   return { repoRoot: resolved, config, vault, store, artifacts, redactor, tokenService, notifier };
+}
+
+export interface ResolvedWorkspaceResult {
+  workspace: OpenedWorkspace;
+  resolved: ResolvedWorkspaceTarget;
+  registry: WorkspaceRegistry;
+}
+
+export async function resolveAndOpenWorkspace(
+  requestedRepoRoot: string,
+  options: { vault?: CredentialVault; registry?: WorkspaceRegistry } = {},
+): Promise<ResolvedWorkspaceResult> {
+  const registry = options.registry ?? new WorkspaceRegistry();
+  const resolved = registry.resolveTargetRepo(requestedRepoRoot);
+  if (resolved.fallbackHub) {
+    ensureFallbackHubWorkspace(resolved.repoRoot);
+  }
+  const workspace = await openRicStackWorkspace(resolved.repoRoot, {
+    vault: options.vault,
+    registry,
+    recordRecent: !resolved.fallbackHub,
+  });
+  return { workspace, resolved, registry };
 }
 
 export async function createLiveOrchestrator(
@@ -134,6 +280,9 @@ export async function createLiveOrchestrator(
           })
         : null;
 
+  const discovery = new SystemModelDiscovery();
+  const catalog = await discovery.discover({ vault: workspace.vault });
+
   const providers = new ProviderRegistry().register(new MockProvider());
   const openAiKey = workspace.vault.resolveSecret('openai', 'OPENAI_API_KEY');
   if (openAiKey) {
@@ -163,17 +312,39 @@ export async function createLiveOrchestrator(
     );
   }
 
+  // Register any locally discovered OpenAI-compatible servers (Ollama, LM Studio)
+  for (const src of catalog.sources) {
+    if (src.kind === 'local-server' && src.available && src.baseUrl) {
+      providers.register(
+        new OpenAIProvider({
+          id: src.id,
+          apiKey: 'local-no-key-required',
+          baseUrl: src.baseUrl,
+        }),
+      );
+    }
+  }
+
   let emailGateway: EmailGateway | null = null;
-  const mailmooseKey = workspace.vault.resolveSecret('mailmoose', 'MAILMOOSE_API_KEY');
-  const mailmooseFrom = process.env.MAILMOOSE_FROM ?? workspace.config.notifications.email.from;
-  if (workspace.config.notifications.email.provider === 'mailmoose' && mailmooseKey && mailmooseFrom) {
-    emailGateway = new MailMooseEmailGateway({
-      apiKey: mailmooseKey,
-      from: mailmooseFrom,
-      apiBaseUrl: workspace.config.notifications.email.apiBaseUrl,
-      confirmNewRecipient: workspace.config.notifications.email.confirmNewRecipient,
+  if (workspace.config.notifications.email.provider === 'zoho' && workspace.vault.get('zoho-mail')) {
+    emailGateway = new ZohoMailEmailGateway({
+      vault: workspace.vault,
+      from: workspace.config.notifications.email.from,
+      region: workspace.config.notifications.email.zohoRegion,
       redactor: workspace.redactor,
     });
+  } else {
+    const mailmooseKey = workspace.vault.resolveSecret('mailmoose', 'MAILMOOSE_API_KEY');
+    const mailmooseFrom = process.env.MAILMOOSE_FROM ?? workspace.config.notifications.email.from;
+    if (workspace.config.notifications.email.provider === 'mailmoose' && mailmooseKey && mailmooseFrom) {
+      emailGateway = new MailMooseEmailGateway({
+        apiKey: mailmooseKey,
+        from: mailmooseFrom,
+        apiBaseUrl: workspace.config.notifications.email.apiBaseUrl,
+        confirmNewRecipient: workspace.config.notifications.email.confirmNewRecipient,
+        redactor: workspace.redactor,
+      });
+    }
   }
 
   const notifier = new FactoryNotifier({
@@ -207,12 +378,39 @@ export async function createLiveOrchestrator(
       }),
     );
 
+  // Register official installed coding-agent CLIs discovered on this system
+  const availableSources = new Set(catalog.sources.filter((s) => s.available).map((s) => s.id));
+  if (availableSources.has('antigravity')) {
+    runtimes.register(new AntigravityCliRuntime({ redactor: workspace.redactor }));
+  }
+  if (availableSources.has('claude-cli')) {
+    runtimes.register(new ClaudeCliRuntime({ redactor: workspace.redactor }));
+  }
+  if (availableSources.has('codex-cli')) {
+    runtimes.register(new CodexCliRuntime({ redactor: workspace.redactor }));
+  }
+  if (availableSources.has('gemini-cli')) {
+    runtimes.register(new GeminiCliRuntime({ redactor: workspace.redactor }));
+  }
+
+  const registeredRuntimes = new Set(runtimes.list());
+  const registeredNativeProviders = new Set(providers.list().filter((id) => id !== 'mock'));
+
   return new RicStackOrchestrator({
     repoRoot: workspace.repoRoot,
     config: workspace.config,
     store: workspace.store,
     artifacts: workspace.artifacts,
     runtimes,
+    resolveAgentTarget: (role, configured) =>
+      resolveEffectiveAgentTarget({
+        role,
+        configured,
+        config: workspace.config,
+        catalog,
+        registeredRuntimes,
+        registeredNativeProviders,
+      }),
     github,
     ...(resolvedGitHubToken
       ? {

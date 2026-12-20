@@ -25,6 +25,7 @@
     "@ricstack/notifications": "0.1.0",
     "@ricstack/orchestrator": "0.1.0",
     "@ricstack/persistence": "0.1.0",
+    "@ricstack/runtimes": "0.1.0",
     "@ui-sdk/core": "0.1.0-beta.13",
     "@ui-sdk/react": "0.1.0-beta.13",
     "@usespaceui/squishmoji": "^0.1.0",

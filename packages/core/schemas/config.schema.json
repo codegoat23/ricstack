@@ -166,8 +166,9 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "provider": { "type": "string", "enum": ["mailmoose", "none"] },
+            "provider": { "type": "string", "enum": ["mailmoose", "zoho", "none"] },
             "apiBaseUrl": { "type": "string", "minLength": 1 },
+            "zohoRegion": { "type": "string", "enum": ["com", "eu", "in", "com.au", "jp"] },
             "from": { "type": "string", "minLength": 1 },
             "defaultRecipients": {
               "type": "array",
@@ -226,6 +227,12 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "fallbackMode": { "type": "string", "enum": ["auto", "strict"] },
+        "preferredModel": { "type": "string", "minLength": 1 },
+        "roleOverrides": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/agentTarget" }
+        },
         "defaults": {
           "type": "object",
           "additionalProperties": false,

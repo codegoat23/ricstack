@@ -1,6 +1,8 @@
+import fs from 'node:fs';
 import type { JobRecord } from '@ricstack/core';
+import { GitManager } from '@ricstack/execution';
 import { runDoctor } from './doctor.js';
-import { createLiveOrchestrator, openRicStackWorkspace } from './factory.js';
+import { createLiveOrchestrator, resolveAndOpenWorkspace } from './factory.js';
 import { initProject } from './installer.js';
 
 function parseArgs(argv: string[]): { command: string; positional: string[]; flags: Record<string, string | boolean> } {
@@ -63,11 +65,22 @@ Usage:
   ricstack approve <job-id-or-issue> [--comment "<text>"] [--run] [--repo <path>]
   ricstack feedback <job-id-or-issue> --message "<text>" [--repo <path>]
   ricstack reject <job-id-or-issue> --reason "<text>" [--repo <path>]
+  ricstack remove <job-id-or-issue> [--repo <path>]
   ricstack dashboard [--repo <path>] [--port <port>]
 `);
 }
 
 export type DashboardLauncher = (options: { repoRoot: string; port: number }) => Promise<void>;
+
+async function openWorkspaceWithRecall(repoRoot: string) {
+  const { workspace, resolved } = await resolveAndOpenWorkspace(repoRoot);
+  if (resolved.recalled) {
+    console.error(
+      `[ricstack] No .ricstack/config.yaml in "${resolved.requestedPath}" — recalled last repository: ${workspace.repoRoot}`,
+    );
+  }
+  return workspace;
+}
 
 export async function runCli(
   argv: string[],
@@ -105,7 +118,7 @@ export async function runCli(
   }
 
   if (command === 'status') {
-    const ws = await openRicStackWorkspace(repoRoot);
+    const ws = await openWorkspaceWithRecall(repoRoot);
     try {
       const target = positional[0];
       if (target) {
@@ -133,7 +146,7 @@ export async function runCli(
       console.error('Usage: ricstack submit --title "<title>" --idea "<idea>" [--figma <url>] [--email <addr>]');
       return 1;
     }
-    const ws = await openRicStackWorkspace(repoRoot);
+    const ws = await openWorkspaceWithRecall(repoRoot);
     try {
       const orch = await createLiveOrchestrator(ws);
       orch.eventBus.onEvent((ev) => {
@@ -169,7 +182,7 @@ export async function runCli(
       console.error('Usage: ricstack approve <job-id-or-issue> [--comment "<text>"] [--run]');
       return 1;
     }
-    const ws = await openRicStackWorkspace(repoRoot);
+    const ws = await openWorkspaceWithRecall(repoRoot);
     try {
       const orch = await createLiveOrchestrator(ws);
       const actor = await orch.github.getOperatorLogin();
@@ -184,7 +197,7 @@ export async function runCli(
   }
 
   if (command === 'queue') {
-    const ws = await openRicStackWorkspace(repoRoot);
+    const ws = await openWorkspaceWithRecall(repoRoot);
     try {
       const orch = await createLiveOrchestrator(ws);
       const items = await orch.planQueue();
@@ -202,7 +215,7 @@ export async function runCli(
   }
 
   if (command === 'run') {
-    const ws = await openRicStackWorkspace(repoRoot);
+    const ws = await openWorkspaceWithRecall(repoRoot);
     try {
       const orch = await createLiveOrchestrator(ws);
       orch.eventBus.onEvent((ev) => {
@@ -230,7 +243,7 @@ export async function runCli(
       console.error('Usage: ricstack feedback <job-id-or-issue> --message "<text>"');
       return 1;
     }
-    const ws = await openRicStackWorkspace(repoRoot);
+    const ws = await openWorkspaceWithRecall(repoRoot);
     try {
       const orch = await createLiveOrchestrator(ws);
       const author = await orch.github.getOperatorLogin();
@@ -249,12 +262,57 @@ export async function runCli(
       console.error('Usage: ricstack reject <job-id-or-issue> --reason "<text>"');
       return 1;
     }
-    const ws = await openRicStackWorkspace(repoRoot);
+    const ws = await openWorkspaceWithRecall(repoRoot);
     try {
       const orch = await createLiveOrchestrator(ws);
       const author = await orch.github.getOperatorLogin();
       const updated = await orch.rejectJob(target, author, reason);
       console.log(`Rejected job ${updated.id}.`);
+      return 0;
+    } finally {
+      await ws.store.close();
+    }
+  }
+
+  if (command === 'remove' || command === 'rm') {
+    const target = positional[0];
+    if (!target) {
+      console.error('Usage: ricstack remove <job-id-or-issue> [--repo <path>]');
+      return 1;
+    }
+    const ws = await openWorkspaceWithRecall(repoRoot);
+    try {
+      const deleted = await ws.store.deleteJob(target);
+      if (!deleted) {
+        console.error(`Job not found: ${target}`);
+        return 1;
+      }
+
+      const artifactsRemoved = ws.artifacts.deleteJobArtifacts(deleted.id);
+      let worktreeCleaned = false;
+      try {
+        const baseBranch = ws.config.git.baseBranch ?? 'main';
+        const branchPrefix = ws.config.git.branchPrefix ?? 'ricstack/';
+        const safeBranch =
+          deleted.branch &&
+          deleted.branch !== baseBranch &&
+          deleted.branch !== 'main' &&
+          deleted.branch !== 'master' &&
+          deleted.branch.startsWith(branchPrefix)
+            ? deleted.branch
+            : undefined;
+        if (deleted.worktreePath && fs.existsSync(deleted.worktreePath)) {
+          const git = new GitManager(ws.repoRoot);
+          await git.removeWorktree(deleted.worktreePath, safeBranch);
+          worktreeCleaned = true;
+        }
+      } catch {
+        // Non-fatal if git worktree was already pruned
+      }
+
+      console.log(`Removed job ${deleted.id} ("${deleted.issueTitle}", was ${deleted.stage}).`);
+      console.log(`  Artifacts: ${artifactsRemoved ? 'deleted' : 'none'}`);
+      console.log(`  Worktree:  ${worktreeCleaned ? 'removed' : 'none'}`);
       return 0;
     } finally {
       await ws.store.close();

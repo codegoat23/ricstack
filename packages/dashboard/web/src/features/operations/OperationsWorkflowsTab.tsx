@@ -53,8 +53,10 @@ function StepNode({
           'relative flex size-8 items-center justify-center rounded-full transition-colors duration-200',
           state === 'queued'
             ? 'border border-dashed border-border bg-background text-muted-foreground'
-            : 'bg-muted',
-          state === 'done' && (isError ? 'text-rose-500' : 'text-emerald-500'),
+            : state === 'done' && !isError
+              ? 'bg-card text-black dark:text-white'
+              : 'bg-muted',
+          state === 'done' && isError && 'text-rose-500',
         )}
       >
         {state === 'running' ? (
@@ -62,7 +64,7 @@ function StepNode({
         ) : state === 'done' && isError ? (
           <XCircle className="h-4 w-4" weight="Filled" />
         ) : state === 'done' ? (
-          <CheckCircle2 className="h-4 w-4" weight="Filled" />
+          <CheckCircle2 className="h-5 w-5" weight="Outline" />
         ) : (
           <Clock className="h-3.5 w-3.5" />
         )}

@@ -6,3 +6,4 @@ export * from './safety.js';
 export * from './schemas.js';
 export * from './artifacts.js';
 export * from './credentials.js';
+export * from './workspaces.js';

@@ -20,6 +20,7 @@ import type {
   DashboardConfigResponse,
   JobDetailResponse,
   McpTestResponse,
+  SystemModelsResponse,
 } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { Collapse, CountdownRing, Shimmer, Swap, useNow } from './ops-motion';
@@ -45,12 +46,16 @@ interface ProviderRow {
 
 export function OperationsProvidersTab({
   configData,
+  modelsCatalog,
   detail,
   onOpenAuth,
+  onRefreshModels,
 }: {
   configData: DashboardConfigResponse | null;
+  modelsCatalog?: SystemModelsResponse | null;
   detail: JobDetailResponse | null;
   onOpenAuth: (target: AuthTarget) => void;
+  onRefreshModels?: () => void;
 }) {
   const [openId, setOpenId] = React.useState<string | null>(null);
   const [probes, setProbes] = React.useState<Record<string, McpTestResponse>>({});
@@ -155,6 +160,38 @@ export function OperationsProvidersTab({
     const conns = configData?.connections ?? {};
     const cfg = configData?.config;
     const list: ProviderRow[] = [];
+
+    // 0. System-Detected Subscription CLIs & Local Model Servers (Antigravity, Claude CLI, Codex CLI, Gemini CLI, Ollama, LM Studio)
+    const systemSources = (modelsCatalog?.sources ?? []).filter(
+      (s) => s.kind !== 'cloud-api' && (s.available || s.id === 'antigravity'),
+    );
+    for (const src of systemSources) {
+      const srcModels = (modelsCatalog?.models ?? []).filter(
+        (m) => m.provider === src.id || m.runtime === src.id,
+      );
+      list.push({
+        id: `sys:${src.id}`,
+        name: src.name,
+        detail: src.detail,
+        statusLabel: src.available ? 'Operational' : 'Not detected',
+        tone: src.available ? 'positive' : 'neutral',
+        p50Ms: null,
+        usedBy:
+          src.kind === 'local-server'
+            ? 'Local OpenAI-compatible inference (zero cloud API cost)'
+            : 'Auto-assigned across Intake, Spec, Architect, Builder, Reviewers & Approver',
+        note: src.available
+          ? `Pulled ${src.modelCount} model${src.modelCount === 1 ? '' : 's'} automatically from your system (zero API key required; GitHub credentials stay strictly isolated in the orchestrator).`
+          : src.detail,
+        icon: <Cpu className="h-4 w-4" />,
+        tools: srcModels.slice(0, 12).map((m) => m.label),
+        history: Array.from({ length: 14 }, (_, i) => ({
+          key: `sys-${src.id}-${i}`,
+          status: src.available ? 'ok' : 'none',
+          title: src.available ? 'Detected' : 'Not detected',
+        })),
+      });
+    }
 
     // 1. GitHub API
     const ghConn = conns.github;
@@ -340,37 +377,63 @@ export function OperationsProvidersTab({
       })),
     });
 
-    // 4. MailMoose Email
+    // 4. Email Gateway (Zoho Mail OAuth 2.0 or MailMoose)
     const mailProvider = cfg?.notifications.email.provider ?? 'none';
+    const zohoConn = conns['zoho-mail'];
     const mailConn = conns.mailmoose;
-    const mailSet = Boolean(mailConn?.connected || env.MAILMOOSE_API_KEY);
+    const isZoho = mailProvider === 'zoho' || (mailProvider === 'none' && Boolean(zohoConn?.connected));
+    const activeEmailConn = isZoho ? zohoConn : mailConn;
+    const mailSet = isZoho
+      ? Boolean(zohoConn?.connected)
+      : Boolean(mailConn?.connected || env.MAILMOOSE_API_KEY);
     const sentLogs = detail?.notifications ?? [];
     list.push({
-      id: 'mailmoose',
-      name: 'MailMoose Email',
+      id: isZoho ? 'zoho-mail' : 'mailmoose',
+      name: isZoho ? 'Zoho Mail (OAuth 2.0)' : 'MailMoose Email',
       detail:
-        mailProvider === 'mailmoose'
-          ? `${sentLogs.length} dispatch${sentLogs.length === 1 ? '' : 'es'} logged`
-          : 'Disabled in config.yaml',
+        isZoho
+          ? `${zohoConn?.accountLabel ? `${zohoConn.accountLabel} · ` : ''}${sentLogs.length} dispatch${sentLogs.length === 1 ? '' : 'es'} logged`
+          : mailProvider === 'mailmoose'
+            ? `${sentLogs.length} dispatch${sentLogs.length === 1 ? '' : 'es'} logged`
+            : 'Disabled in config.yaml (select Zoho Mail or MailMoose)',
       statusLabel:
-        mailProvider === 'none' ? 'Disabled' : mailSet ? 'Operational' : 'Not connected',
-      tone: mailProvider === 'none' ? 'neutral' : mailSet ? 'positive' : 'warning',
+        mailProvider === 'none' && !zohoConn?.connected
+          ? 'Disabled'
+          : mailSet
+            ? 'Operational'
+            : 'Not connected',
+      tone:
+        mailProvider === 'none' && !zohoConn?.connected
+          ? 'neutral'
+          : mailSet
+            ? 'positive'
+            : 'warning',
       p50Ms: null,
       usedBy: 'Human Approval Links (Option A) & Job Progress Emails',
-      note:
-        mailProvider === 'none'
-          ? 'Email notifications are disabled.'
+      note: isZoho
+        ? zohoConn?.connected
+          ? `Authenticated via Zoho OAuth 2.0 (${zohoConn.accountLabel}) — zero password stored.`
+          : 'Click Connect to sign in via Zoho OAuth 2.0 (send-only scope, no password stored).'
+        : mailProvider === 'none'
+          ? 'Email notifications are disabled. Pick Zoho Mail (OAuth) or MailMoose in the GitHub accordion.'
           : mailSet
             ? `Authenticated via ${mailConn?.source === 'vault' ? 'encrypted local vault' : 'MAILMOOSE_API_KEY env'}.`
             : 'Click Connect to save your MailMoose API key encrypted locally.',
       icon: <Mail className="h-4 w-4" />,
-      connectedSummary: mailConn,
-      authTarget: {
-        connectionId: 'mailmoose',
-        title: 'MailMoose Email',
-        kind: 'mailmoose',
-        summary: mailConn,
-      },
+      connectedSummary: activeEmailConn,
+      authTarget: isZoho
+        ? {
+            connectionId: 'zoho-mail',
+            title: 'Zoho Mail',
+            kind: 'zoho-mail',
+            summary: zohoConn,
+          }
+        : {
+            connectionId: 'mailmoose',
+            title: 'MailMoose Email',
+            kind: 'mailmoose',
+            summary: mailConn,
+          },
       history: Array.from({ length: 14 }, (_, i) => {
         const log = sentLogs[i - (14 - sentLogs.length)];
         return {
@@ -462,7 +525,7 @@ export function OperationsProvidersTab({
     }
 
     return list;
-  }, [configData, detail, probes]);
+  }, [configData, modelsCatalog, detail, probes]);
 
   const opCount = rows.filter((r) => r.tone === 'positive').length;
 
@@ -492,7 +555,10 @@ export function OperationsProvidersTab({
             variant="outline"
             size="sm"
             disabled={refreshing}
-            onClick={() => void probeAllMcp(true)}
+            onClick={() => {
+              onRefreshModels?.();
+              void probeAllMcp(true);
+            }}
             aria-label="Probe MCP providers now"
           >
             <RotateCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />

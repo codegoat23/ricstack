@@ -593,6 +593,25 @@ export class SqlitePersistenceStore implements PersistenceStore {
     });
   }
 
+  async deleteJob(idOrIssue: string | number): Promise<JobRecord | null> {
+    const existing = await this.getJob(idOrIssue);
+    if (!existing) return null;
+
+    return this.inTransaction((db) => {
+      const id = existing.id;
+      db.prepare('UPDATE figma_change_proposals SET job_id = NULL WHERE job_id = ?').run(id);
+      db.prepare('DELETE FROM job_rounds WHERE job_id = ?').run(id);
+      db.prepare('DELETE FROM review_verdicts WHERE job_id = ?').run(id);
+      db.prepare('DELETE FROM usage_ledger WHERE job_id = ?').run(id);
+      db.prepare('DELETE FROM events WHERE job_id = ?').run(id);
+      db.prepare('DELETE FROM leases WHERE job_id = ?').run(id);
+      db.prepare('DELETE FROM approval_tokens WHERE job_id = ?').run(id);
+      db.prepare('DELETE FROM notification_log WHERE job_id = ?').run(id);
+      db.prepare('DELETE FROM jobs WHERE id = ?').run(id);
+      return existing;
+    });
+  }
+
   async transitionJob(
     id: string,
     toStage: JobStage,

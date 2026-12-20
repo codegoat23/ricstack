@@ -58,6 +58,7 @@ export interface PersistenceStore {
     patch?: Partial<Omit<JobRecord, 'id' | 'sequence' | 'issueNumber' | 'stage'>>,
     eventMessage?: string,
   ): Promise<JobRecord>;
+  deleteJob(idOrIssue: string | number): Promise<JobRecord | null>;
 
   countActiveJobs(excludeJobId?: string): Promise<number>;
 

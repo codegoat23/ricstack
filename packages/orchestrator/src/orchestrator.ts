@@ -36,6 +36,7 @@ import {
   validateReviewOutput,
   validateSpecOutput,
   type AgentRole,
+  type AgentTargetConfig,
   type ApproverOutput,
   type ArchitectureOutput,
   type BuilderOutput,
@@ -78,12 +79,22 @@ export interface QueueItem {
   note: string;
 }
 
+export interface ResolvedAgentDispatch {
+  target: AgentTargetConfig;
+  reroutedFrom?: string;
+}
+
 export interface OrchestratorOptions {
   repoRoot: string;
   config: RicStackConfig;
   store: PersistenceStore;
   artifacts: ArtifactStore;
   runtimes: RuntimeRegistry;
+  /** Optional resolver that can auto-route unavailable models to discovered system runtimes/models. */
+  resolveAgentTarget?: (
+    role: AgentRole,
+    configured: AgentTargetConfig,
+  ) => Promise<ResolvedAgentDispatch> | ResolvedAgentDispatch;
   github: GitHubGateway;
   /** Optional factory to create a scoped GitHubGateway targeting a newly created `owner/repo` in greenfield `repoMode: 'create'` jobs. */
   createGitHubGatewayForRepo?: (owner: string, repo: string) => GitHubGateway;
@@ -120,6 +131,7 @@ export class RicStackOrchestrator {
   private readonly worktreesRoot: string;
   private readonly greenfieldReposRoot: string;
   private readonly createGitHubGatewayForRepo?: (owner: string, repo: string) => GitHubGateway;
+  private readonly resolveAgentTargetFn?: OrchestratorOptions['resolveAgentTarget'];
   private readonly scopedGitHubCache = new Map<string, GitHubGateway>();
 
   constructor(options: OrchestratorOptions) {
@@ -128,6 +140,7 @@ export class RicStackOrchestrator {
     this.store = options.store;
     this.artifacts = options.artifacts;
     this.runtimes = options.runtimes;
+    this.resolveAgentTargetFn = options.resolveAgentTarget;
     this.github = options.github;
     this.createGitHubGatewayForRepo = options.createGitHubGatewayForRepo;
     this.git = options.git;
@@ -628,6 +641,31 @@ export class RicStackOrchestrator {
     }
   }
 
+  private async resolveDispatchTarget(
+    job: JobRecord,
+    role: AgentRole,
+    configured: AgentTargetConfig,
+  ): Promise<AgentTargetConfig> {
+    if (!this.resolveAgentTargetFn) {
+      return configured;
+    }
+    const resolved = await this.resolveAgentTargetFn(role, configured);
+    if (resolved.reroutedFrom) {
+      await this.emit(
+        job,
+        'model_routed',
+        `Auto-routed ${role} from ${resolved.reroutedFrom} → ${resolved.target.runtime}/${resolved.target.model}`,
+        {
+          role,
+          from: resolved.reroutedFrom,
+          runtime: resolved.target.runtime,
+          model: resolved.target.model,
+        },
+      );
+    }
+    return resolved.target;
+  }
+
   private async runIntakeStage(job: JobRecord): Promise<void> {
     const issueMd = await this.writeIssueArtifact(job);
     const instructions = this.readProjectInstructions(this.repoRoot);
@@ -643,7 +681,11 @@ export class RicStackOrchestrator {
       previousIntakes,
     );
 
-    const target = this.config.routing.defaults.intake;
+    const target = await this.resolveDispatchTarget(
+      job,
+      'intake',
+      this.config.routing.defaults.intake,
+    );
     const runtime = this.runtimes.get(target.runtime);
     const result = await runtime.run<IntakeOutput>({
       jobId: job.id,
@@ -752,7 +794,11 @@ export class RicStackOrchestrator {
       snapshot.variableDefs,
     );
 
-    const target = this.config.routing.defaults.designInspector;
+    const target = await this.resolveDispatchTarget(
+      job,
+      'design-inspector',
+      this.config.routing.defaults.designInspector,
+    );
     const runtime = this.runtimes.get(target.runtime);
     const result = await runtime.run<DesignBriefOutput>({
       jobId: job.id,
@@ -867,7 +913,11 @@ export class RicStackOrchestrator {
       designBriefMd,
     );
 
-    const target = job.routing?.defaults.spec ?? this.config.routing.defaults.spec;
+    const target = await this.resolveDispatchTarget(
+      job,
+      'spec',
+      job.routing?.defaults.spec ?? this.config.routing.defaults.spec,
+    );
     const runtime = this.runtimes.get(target.runtime);
     const result = await runtime.run<SpecOutput>({
       jobId: job.id,
@@ -937,7 +987,11 @@ export class RicStackOrchestrator {
       designBriefMd,
     );
 
-    const target = job.routing?.defaults.architect ?? this.config.routing.defaults.architect;
+    const target = await this.resolveDispatchTarget(
+      job,
+      'architect',
+      job.routing?.defaults.architect ?? this.config.routing.defaults.architect,
+    );
     const runtime = this.runtimes.get(target.runtime);
     const result = await runtime.run<ArchitectureOutput>({
       jobId: job.id,
@@ -1045,7 +1099,11 @@ export class RicStackOrchestrator {
     const feedbackSections = this.collectBuilderFeedback(job);
     const allocatedPorts = this.ports.allocate(job.sequence);
 
-    const target = job.routing?.defaults.builder ?? this.config.routing.defaults.builder;
+    const target = await this.resolveDispatchTarget(
+      job,
+      'builder',
+      job.routing?.defaults.builder ?? this.config.routing.defaults.builder,
+    );
     const runtime = this.runtimes.get(target.runtime);
     const baseRef = `${this.config.git.remote}/${this.config.git.baseBranch}`;
     const jobGit = this.getGitForJob(job);
@@ -1452,7 +1510,8 @@ export class RicStackOrchestrator {
           return;
         }
 
-        const target = reviewersMap[lens]!;
+        const role = `reviewer-${lens}` as AgentRole;
+        const target = await this.resolveDispatchTarget(job, role, reviewersMap[lens]!);
         const runtime = this.runtimes.get(target.runtime);
         const prevReviewMd =
           job.round > 1
@@ -1472,7 +1531,6 @@ export class RicStackOrchestrator {
           architectureMd,
         );
 
-        const role = `reviewer-${lens}` as AgentRole;
         const port =
           lens === 'ux'
             ? allocatedPorts.reviewerUx
@@ -1606,7 +1664,11 @@ export class RicStackOrchestrator {
       diffText,
     );
 
-    const target = job.routing?.defaults.approver ?? this.config.routing.defaults.approver;
+    const target = await this.resolveDispatchTarget(
+      job,
+      'approver',
+      job.routing?.defaults.approver ?? this.config.routing.defaults.approver,
+    );
     const runtime = this.runtimes.get(target.runtime);
     const res = await runtime.run<ApproverOutput>({
       jobId: job.id,

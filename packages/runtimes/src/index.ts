@@ -5,3 +5,5 @@ export * from './mcp-bridge.js';
 export * from './native-runtime.js';
 export * from './mock-runtime.js';
 export * from './cli-runtime.js';
+export * from './system-cli-runtimes.js';
+export * from './discovery.js';

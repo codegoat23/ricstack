@@ -8,6 +8,21 @@ export interface VerifiedGitHubAccount {
   scopes: string[];
 }
 
+export interface GitHubPortfolioRepo {
+  id: number;
+  name: string;
+  owner: string;
+  fullName: string;
+  private: boolean;
+  description: string | null;
+  htmlUrl: string;
+  cloneUrl: string;
+  defaultBranch: string;
+  language: string | null;
+  updatedAt: string;
+  stargazersCount: number;
+}
+
 export interface VerifiedFigmaAccount {
   handle: string;
   email?: string;
@@ -61,6 +76,83 @@ export async function verifyGitHubToken(
     ...(data.avatar_url ? { avatarUrl: data.avatar_url } : {}),
     scopes,
   };
+}
+
+export async function listGitHubPortfolioRepos(
+  token: string,
+  options: {
+    apiBaseUrl?: string;
+    query?: string;
+    perPage?: number;
+    fetchImpl?: typeof fetch;
+  } = {},
+): Promise<GitHubPortfolioRepo[]> {
+  const apiBaseUrl = (options.apiBaseUrl ?? 'https://api.github.com').replace(/\/+$/, '');
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const perPage = Math.max(1, Math.min(100, options.perPage ?? 50));
+  const redactor = new SecretRedactor([token]);
+
+  const url = `${apiBaseUrl}/user/repos?sort=updated&direction=desc&per_page=${perPage}&affiliation=owner,collaborator,organization_member`;
+  const res = await fetchImpl(url, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'ricstack-factory',
+    },
+  });
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(
+      `Failed to load GitHub repositories (HTTP ${res.status}): ${redactor.redact(body.slice(0, 180))}`,
+    );
+  }
+
+  const raw = (await res.json()) as Array<{
+    id?: number;
+    name?: string;
+    full_name?: string;
+    owner?: { login?: string };
+    private?: boolean;
+    description?: string | null;
+    html_url?: string;
+    clone_url?: string;
+    default_branch?: string;
+    language?: string | null;
+    updated_at?: string;
+    stargazers_count?: number;
+    archived?: boolean;
+  }>;
+
+  const repos: GitHubPortfolioRepo[] = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item.name || !item.owner?.login || !item.clone_url) continue;
+    if (item.archived) continue;
+    repos.push({
+      id: item.id ?? 0,
+      name: item.name,
+      owner: item.owner.login,
+      fullName: item.full_name ?? `${item.owner.login}/${item.name}`,
+      private: Boolean(item.private),
+      description: item.description ?? null,
+      htmlUrl: item.html_url ?? `https://github.com/${item.owner.login}/${item.name}`,
+      cloneUrl: item.clone_url,
+      defaultBranch: item.default_branch ?? 'main',
+      language: item.language ?? null,
+      updatedAt: item.updated_at ?? new Date().toISOString(),
+      stargazersCount: item.stargazers_count ?? 0,
+    });
+  }
+
+  const q = options.query?.trim().toLowerCase();
+  if (!q) return repos;
+  return repos.filter(
+    (r) =>
+      r.fullName.toLowerCase().includes(q) ||
+      (r.description ?? '').toLowerCase().includes(q) ||
+      (r.language ?? '').toLowerCase().includes(q),
+  );
 }
 
 export async function verifyFigmaToken(

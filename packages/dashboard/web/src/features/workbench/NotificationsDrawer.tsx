@@ -28,6 +28,7 @@ export interface NotificationsDrawerProps {
   jobs: JobSummary[];
   selectedJobId: string | null;
   onSelectJob: (jobId: string) => void;
+  onDeleteJob?: (jobId: string) => Promise<void>;
   events: JobEventItem[];
   notifications: NotificationItem[];
   figmaProposals?: FigmaChangeProposal[];
@@ -59,6 +60,7 @@ export function NotificationsDrawer({
   jobs,
   selectedJobId,
   onSelectJob,
+  onDeleteJob,
   events,
   notifications,
   figmaProposals = [],
@@ -201,6 +203,7 @@ export function NotificationsDrawer({
                 onSelectJob(jobId);
                 onOpenChange(false);
               }}
+              onDeleteJob={onDeleteJob}
             />
           )}
 

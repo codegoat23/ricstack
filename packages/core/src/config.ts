@@ -212,6 +212,7 @@ export function parseAndValidateConfig(rawYaml: string): RicStackConfig {
       email: {
         provider: raw.notifications?.email?.provider ?? 'none',
         apiBaseUrl: raw.notifications?.email?.apiBaseUrl ?? 'https://www.mailmoose.dev/api/v1',
+        zohoRegion: raw.notifications?.email?.zohoRegion ?? 'com',
         ...(raw.notifications?.email?.from ? { from: raw.notifications.email.from } : {}),
         defaultRecipients: raw.notifications?.email?.defaultRecipients ?? [],
         confirmNewRecipient: raw.notifications?.email?.confirmNewRecipient ?? true,
@@ -243,6 +244,18 @@ export function parseAndValidateConfig(rawYaml: string): RicStackConfig {
       },
     },
     routing: {
+      fallbackMode: raw.routing?.fallbackMode === 'strict' ? 'strict' : 'auto',
+      ...(typeof raw.routing?.preferredModel === 'string' && raw.routing.preferredModel.trim()
+        ? { preferredModel: raw.routing.preferredModel.trim() }
+        : {}),
+      ...(raw.routing?.roleOverrides && typeof raw.routing.roleOverrides === 'object'
+        ? {
+            roleOverrides: normalizeReviewerMap(
+              raw.routing.roleOverrides as Record<string, Partial<AgentTargetConfig>>,
+              'openai:gpt-4.1',
+            ),
+          }
+        : {}),
       defaults: {
         intake: normalizeTarget(defaults.intake, 'openai:gpt-4.1'),
         designInspector: normalizeTarget(defaults.designInspector ?? defaults.spec, 'openai:gpt-4.1'),

@@ -258,6 +258,19 @@ notifications:
       } finally {
         await new Promise<void>((resolve) => mockMcp.close(() => resolve()));
       }
+
+      // DELETE /api/jobs/:id removes job, events, and artifacts cleanly
+      const delRes = await fetch(`${dash.url}/api/jobs/${job.id}`, { method: 'DELETE' });
+      expect(delRes.status).toBe(200);
+      const delJson = (await delRes.json()) as any;
+      expect(delJson.ok).toBe(true);
+      expect(delJson.deleted.id).toBe(job.id);
+      expect(delJson.artifactsRemoved).toBe(true);
+
+      const afterDeleteJobs = (await (await fetch(`${dash.url}/api/jobs`)).json()) as any;
+      expect(afterDeleteJobs.jobs).toEqual([]);
+      const missingRes = await fetch(`${dash.url}/api/jobs/${job.id}`, { method: 'DELETE' });
+      expect(missingRes.status).toBe(404);
     } finally {
       await dash.close();
       await store.close();

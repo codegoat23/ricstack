@@ -137,6 +137,14 @@ describe('SqlitePersistenceStore', () => {
     expect(await store.hasNotificationKey('notif-1')).toBe(true);
     expect((await store.listNotifications(subJob.id)).length).toBe(1);
 
+    // Delete job removes the job + child rows cleanly
+    const removed = await store.deleteJob(subJob.id);
+    expect(removed?.id).toBe(subJob.id);
+    expect(await store.getJob(subJob.id)).toBeNull();
+    expect(await store.listNotifications(subJob.id)).toEqual([]);
+    expect(await store.listApprovalTokens(subJob.id)).toEqual([]);
+    expect(await store.deleteJob('does-not-exist')).toBeNull();
+
     await store.close();
   });
 });
@@ -153,5 +161,8 @@ describe('ArtifactStore', () => {
     expect(artifacts.listArtifacts('001-test')).toEqual(['round-1/checks.md']);
 
     expect(() => artifacts.readText('001-test', '../../etc/passwd')).toThrow(/escapes/);
+    expect(artifacts.deleteJobArtifacts('001-test')).toBe(true);
+    expect(artifacts.listArtifacts('001-test')).toEqual([]);
+    expect(artifacts.deleteJobArtifacts('001-test')).toBe(false);
   });
 });

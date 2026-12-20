@@ -7,6 +7,7 @@ import type {
 } from './types.js';
 
 export interface OpenAIProviderOptions {
+  id?: string;
   apiKey: string;
   baseUrl?: string;
   organization?: string;
@@ -60,7 +61,7 @@ function toOpenAIMessages(messages: ProviderMessage[]): Array<Record<string, unk
 }
 
 export class OpenAIProvider implements ModelProvider {
-  readonly id = 'openai';
+  readonly id: string;
   private readonly apiKey: string;
   private readonly baseUrl: string;
   private readonly organization?: string;
@@ -71,6 +72,7 @@ export class OpenAIProvider implements ModelProvider {
     if (!options.apiKey) {
       throw new Error('OpenAIProvider requires an apiKey (set OPENAI_API_KEY)');
     }
+    this.id = options.id ?? 'openai';
     this.apiKey = options.apiKey;
     this.baseUrl = (options.baseUrl ?? 'https://api.openai.com/v1').replace(/\/$/, '');
     this.organization = options.organization;

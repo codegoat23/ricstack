@@ -338,12 +338,18 @@ export interface DashboardConfig {
     publicBaseUrl: string;
     approvalTokenTtlHours: number;
     email: {
-      provider: 'mailmoose' | 'none';
+      provider: 'mailmoose' | 'zoho' | 'none';
       apiBaseUrl: string;
+      zohoRegion: 'com' | 'eu' | 'in' | 'com.au' | 'jp';
       from?: string;
       defaultRecipients: string[];
       confirmNewRecipient: boolean;
     };
+  };
+  routing?: {
+    fallbackMode: 'auto' | 'strict';
+    preferredModel?: string;
+    roleOverrides?: Record<string, { runtime: string; model: string }>;
   };
 }
 
@@ -462,6 +468,90 @@ export interface FigmaWatchCheckResponse {
   state: FigmaWatchState;
   proposal: FigmaChangeProposal | null;
   watch: FigmaWatchStatusResponse;
+}
+
+export interface WorkspaceEntry {
+  repoRoot: string;
+  name: string;
+  githubOwner?: string;
+  githubRepo?: string;
+  lastOpenedAt: string;
+}
+
+export interface WorkspacesResponse {
+  activeRepoRoot: string | null;
+  activeProjectName: string;
+  activeGitHubFullName: string | null;
+  recalledFromPath: string | null;
+  isFallbackHub: boolean;
+  canSwitch: boolean;
+  canConfigurePortfolio: boolean;
+  recent: WorkspaceEntry[];
+}
+
+export interface GitHubPortfolioRepoItem {
+  id: number;
+  name: string;
+  owner: string;
+  fullName: string;
+  private: boolean;
+  description: string | null;
+  htmlUrl: string;
+  cloneUrl: string;
+  defaultBranch: string;
+  language: string | null;
+  updatedAt: string;
+  stargazersCount: number;
+  configured: boolean;
+  localPath: string | null;
+  isActive: boolean;
+}
+
+export interface GitHubPortfolioReposResponse {
+  repos: GitHubPortfolioRepoItem[];
+}
+
+export type SystemModelSourceKind =
+  | 'antigravity-cli'
+  | 'claude-cli'
+  | 'codex-cli'
+  | 'gemini-cli'
+  | 'cloud-api'
+  | 'local-server';
+
+export interface SystemModelDescriptor {
+  id: string;
+  runtime: string;
+  provider: string;
+  model: string;
+  label: string;
+  source: SystemModelSourceKind;
+  tier: 'primary' | 'fast';
+  specialty: 'reasoning' | 'coding' | 'fast' | 'general';
+  costModel: 'subscription' | 'api' | 'local';
+}
+
+export interface SystemModelSourceSummary {
+  id: string;
+  name: string;
+  kind: SystemModelSourceKind;
+  available: boolean;
+  modelCount: number;
+  detail: string;
+  binaryPath?: string;
+  baseUrl?: string;
+}
+
+export interface SystemModelsResponse {
+  discoveredAt: string;
+  sources: SystemModelSourceSummary[];
+  models: SystemModelDescriptor[];
+  primary: SystemModelDescriptor | null;
+  fast: SystemModelDescriptor | null;
+  roleAssignments: Record<string, { runtime: string; model: string } | null>;
+  preferredModel: string;
+  fallbackMode: 'auto' | 'strict';
+  roleOverrides: Record<string, { runtime: string; model: string }>;
 }
 
 export const ACTIVE_STAGES = new Set<JobStage>([

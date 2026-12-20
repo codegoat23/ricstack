@@ -32,6 +32,7 @@ export interface FigmaWatchCheckResult {
 
 export interface FigmaWatcherServiceOptions {
   store: PersistenceStore;
+  getStore?: () => PersistenceStore;
   getConfig: () => RicStackConfig | null;
   getFigmaToken: () => Promise<string | undefined>;
   getOrchestrator: () => RicStackOrchestrator | undefined;
@@ -48,6 +49,10 @@ export class FigmaWatcherService {
 
   constructor(opts: FigmaWatcherServiceOptions) {
     this.opts = opts;
+  }
+
+  private store(): PersistenceStore {
+    return this.opts.getStore ? this.opts.getStore() : this.opts.store;
   }
 
   start(): void {
@@ -85,13 +90,13 @@ export class FigmaWatcherService {
       try {
         const ref = parseFigmaUrl(figmaUrl);
         const watchKey = makeFigmaWatchKey(ref.fileKey, ref.nodeId ?? null);
-        state = await this.opts.store.getFigmaWatchState(watchKey);
+        state = await this.store().getFigmaWatchState(watchKey);
       } catch {
         state = null;
       }
     }
 
-    const proposals = await this.opts.store.listFigmaChangeProposals({ limit: 25 });
+    const proposals = await this.store().listFigmaChangeProposals({ limit: 25 });
     const pendingCount = proposals.filter((p) => p.status === 'pending_approval').length;
 
     return {
@@ -118,7 +123,7 @@ export class FigmaWatcherService {
 
     const ref = parseFigmaUrl(figmaUrl);
     const watchKey = makeFigmaWatchKey(ref.fileKey, ref.nodeId ?? null);
-    const existing = await this.opts.store.getFigmaWatchState(watchKey);
+    const existing = await this.store().getFigmaWatchState(watchKey);
 
     this.checking = true;
     try {
@@ -135,7 +140,7 @@ export class FigmaWatcherService {
 
       // First capture establishes baseline without raising a false-positive proposal
       if (!existing) {
-        const saved = await this.opts.store.upsertFigmaWatchState({
+        const saved = await this.store().upsertFigmaWatchState({
           watchKey,
           fileKey: fresh.fileKey,
           nodeId: fresh.nodeId,
@@ -153,7 +158,7 @@ export class FigmaWatcherService {
       }
 
       const diff = diffFigmaSnapshots(existing.baseline, fresh);
-      const updatedState = await this.opts.store.upsertFigmaWatchState({
+      const updatedState = await this.store().upsertFigmaWatchState({
         ...existing,
         figmaUrl: fresh.figmaUrl,
         lastSource: fresh.source,
@@ -167,7 +172,7 @@ export class FigmaWatcherService {
       }
 
       // Deduplicate against an already-pending proposal for the exact same version/hash
-      const pending = await this.opts.store.listFigmaChangeProposals({
+      const pending = await this.store().listFigmaChangeProposals({
         status: 'pending_approval',
         limit: 15,
       });
@@ -184,7 +189,7 @@ export class FigmaWatcherService {
         return { status: 'change_detected', state: updatedState, proposal: duplicate };
       }
 
-      const proposal = await this.opts.store.createFigmaChangeProposal({
+      const proposal = await this.store().createFigmaChangeProposal({
         watchKey,
         fileKey: fresh.fileKey,
         nodeId: fresh.nodeId,
@@ -206,7 +211,7 @@ export class FigmaWatcherService {
       return { status: 'change_detected', state: updatedState, proposal };
     } catch (err) {
       if (existing) {
-        await this.opts.store.upsertFigmaWatchState({
+        await this.store().upsertFigmaWatchState({
           ...existing,
           lastCheckedAt: new Date().toISOString(),
           lastError: (err as Error).message,
@@ -222,7 +227,7 @@ export class FigmaWatcherService {
   async approveProposal(
     id: string,
   ): Promise<{ proposal: FigmaChangeProposalRecord; job: JobRecord }> {
-    const proposal = await this.opts.store.getFigmaChangeProposal(id);
+    const proposal = await this.store().getFigmaChangeProposal(id);
     if (!proposal) {
       throw new Error('Figma change proposal not found.');
     }
@@ -247,7 +252,7 @@ export class FigmaWatcherService {
     });
 
     // Advance baseline to the approved Figma snapshot so we won't re-alert on the same edit
-    await this.opts.store.upsertFigmaWatchState({
+    await this.store().upsertFigmaWatchState({
       watchKey: proposal.watchKey,
       fileKey: proposal.fileKey,
       nodeId: proposal.nodeId,
@@ -261,7 +266,7 @@ export class FigmaWatcherService {
       lastError: null,
     });
 
-    const resolved = (await this.opts.store.resolveFigmaChangeProposal(id, 'approved', job.id))!;
+    const resolved = (await this.store().resolveFigmaChangeProposal(id, 'approved', job.id))!;
     this.opts.onDriveJob(job.id);
     this.opts.onBroadcast('figma_watch_updated', await this.getStatus());
 
@@ -269,7 +274,7 @@ export class FigmaWatcherService {
   }
 
   async dismissProposal(id: string): Promise<{ proposal: FigmaChangeProposalRecord }> {
-    const proposal = await this.opts.store.getFigmaChangeProposal(id);
+    const proposal = await this.store().getFigmaChangeProposal(id);
     if (!proposal) {
       throw new Error('Figma change proposal not found.');
     }
@@ -278,7 +283,7 @@ export class FigmaWatcherService {
     }
 
     // Advance baseline so RicStack acknowledges this change and waits for the next Figma edit
-    await this.opts.store.upsertFigmaWatchState({
+    await this.store().upsertFigmaWatchState({
       watchKey: proposal.watchKey,
       fileKey: proposal.fileKey,
       nodeId: proposal.nodeId,
@@ -292,7 +297,7 @@ export class FigmaWatcherService {
       lastError: null,
     });
 
-    const resolved = (await this.opts.store.resolveFigmaChangeProposal(id, 'dismissed', null))!;
+    const resolved = (await this.store().resolveFigmaChangeProposal(id, 'dismissed', null))!;
     this.opts.onBroadcast('figma_watch_updated', await this.getStatus());
     return { proposal: resolved };
   }

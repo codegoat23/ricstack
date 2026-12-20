@@ -8,6 +8,7 @@ import type {
   FigmaWatchStatusResponse,
   GitHubDevicePollResponse,
   GitHubDeviceStartResponse,
+  GitHubPortfolioReposResponse,
   JobDetailResponse,
   JobDiffResponse,
   JobEventItem,
@@ -16,6 +17,8 @@ import type {
   McpTestResponse,
   NotificationItem,
   OverviewResponse,
+  SystemModelsResponse,
+  WorkspacesResponse,
 } from './types';
 
 export class ApiError extends Error {
@@ -41,6 +44,32 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getOverview: () => fetchJson<OverviewResponse>('/api/overview'),
+  getModels: (refresh = false) =>
+    fetchJson<SystemModelsResponse>(refresh ? '/api/models?refresh=1' : '/api/models'),
+  getWorkspaces: () => fetchJson<WorkspacesResponse>('/api/workspaces'),
+  switchWorkspace: (repoRoot: string) =>
+    fetchJson<WorkspacesResponse & { ok: true }>('/api/workspaces/switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repoRoot }),
+    }),
+  listGitHubRepos: (query?: string) =>
+    fetchJson<GitHubPortfolioReposResponse>(
+      query && query.trim()
+        ? `/api/github/repos?q=${encodeURIComponent(query.trim())}`
+        : '/api/github/repos',
+    ),
+  configureGitHubRepo: (payload: {
+    owner: string;
+    repo: string;
+    cloneUrl: string;
+    defaultBranch?: string;
+  }) =>
+    fetchJson<WorkspacesResponse & { ok: true }>('/api/github/repos/configure', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   getJobs: () => fetchJson<{ jobs: JobSummary[] }>('/api/jobs'),
   getActivity: () =>
     fetchJson<{ events: JobEventItem[]; notifications: NotificationItem[] }>('/api/activity'),
@@ -115,6 +144,25 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ flowId }),
     }),
+  startZohoOAuth: (payload: {
+    region: 'com' | 'eu' | 'in' | 'com.au' | 'jp';
+    clientId: string;
+    clientSecret: string;
+  }) =>
+    fetchJson<{ authorizationUrl: string; state: string; redirectUri: string }>(
+      '/api/auth/zoho/start',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+  sendZohoTestEmail: (to?: string) =>
+    fetchJson<{ ok: true; to: string; messageId: string }>('/api/auth/zoho/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(to ? { to } : {}),
+    }),
   getFigmaWatch: () => fetchJson<FigmaWatchStatusResponse>('/api/figma/watch'),
   checkFigmaWatchNow: () =>
     fetchJson<FigmaWatchCheckResponse>('/api/figma/watch/check', {
@@ -137,6 +185,15 @@ export const api = {
     }),
   getJobDetail: (jobId: string) =>
     fetchJson<JobDetailResponse>(`/api/jobs/${encodeURIComponent(jobId)}`),
+  deleteJob: (jobId: string) =>
+    fetchJson<{
+      ok: true;
+      deleted: JobSummary;
+      artifactsRemoved: boolean;
+      worktreeCleaned: boolean;
+    }>(`/api/jobs/${encodeURIComponent(jobId)}`, {
+      method: 'DELETE',
+    }),
   getJobArtifact: (jobId: string, artifactPath: string) =>
     fetchJson<{ jobId: string; path: string; content: string }>(
       `/api/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(artifactPath)}`,

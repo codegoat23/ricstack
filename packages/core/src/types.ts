@@ -145,8 +145,9 @@ export interface RicStackConfig {
     publicBaseUrl: string;
     approvalTokenTtlHours: number;
     email: {
-      provider: 'mailmoose' | 'none';
+      provider: 'mailmoose' | 'zoho' | 'none';
       apiBaseUrl: string;
+      zohoRegion: 'com' | 'eu' | 'in' | 'com.au' | 'jp';
       from?: string;
       defaultRecipients: string[];
       confirmNewRecipient: boolean;
@@ -167,6 +168,9 @@ export interface RicStackConfig {
     definitions: Record<string, string>;
   };
   routing: {
+    fallbackMode: 'auto' | 'strict';
+    preferredModel?: string;
+    roleOverrides?: Record<string, AgentTargetConfig>;
     defaults: {
       intake: AgentTargetConfig;
       designInspector: AgentTargetConfig;
@@ -542,4 +546,45 @@ export interface FigmaChangeProposalRecord {
   jobId: string | null;
   createdAt: string;
   resolvedAt: string | null;
+}
+
+export type SystemModelSourceKind =
+  | 'antigravity-cli'
+  | 'claude-cli'
+  | 'codex-cli'
+  | 'gemini-cli'
+  | 'cloud-api'
+  | 'local-server';
+
+export interface SystemModelDescriptor {
+  /** Full canonical identifier, e.g. "antigravity:gemini-4-neon-medium", "claude-cli:sonnet", "ollama:qwen2.5-coder". */
+  id: string;
+  runtime: string;
+  provider: string;
+  model: string;
+  label: string;
+  source: SystemModelSourceKind;
+  tier: 'primary' | 'fast';
+  specialty: 'reasoning' | 'coding' | 'fast' | 'general';
+  costModel: 'subscription' | 'api' | 'local';
+}
+
+export interface SystemModelSourceSummary {
+  id: string;
+  name: string;
+  kind: SystemModelSourceKind;
+  available: boolean;
+  modelCount: number;
+  detail: string;
+  binaryPath?: string;
+  baseUrl?: string;
+}
+
+export interface SystemModelCatalog {
+  discoveredAt: string;
+  sources: SystemModelSourceSummary[];
+  models: SystemModelDescriptor[];
+  primary: SystemModelDescriptor | null;
+  fast: SystemModelDescriptor | null;
+  roleAssignments: Record<string, AgentTargetConfig | null>;
 }

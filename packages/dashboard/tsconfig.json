@@ -11,6 +11,7 @@
     { "path": "../figma" },
     { "path": "../persistence" },
     { "path": "../notifications" },
-    { "path": "../orchestrator" }
+    { "path": "../orchestrator" },
+    { "path": "../runtimes" }
   ]
 }
