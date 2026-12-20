@@ -30,6 +30,9 @@ const DEFAULT_SAFE_ENV_KEYS = new Set([
   'PATH',
   'PATHEXT',
   'HOME',
+  // macOS CLIs (e.g. Claude Code) look up their keychain sign-in by user name.
+  'USER',
+  'LOGNAME',
   'USERPROFILE',
   'HOMEDRIVE',
   'HOMEPATH',

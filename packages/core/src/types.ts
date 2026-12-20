@@ -578,6 +578,13 @@ export interface SystemModelSourceSummary {
   detail: string;
   binaryPath?: string;
   baseUrl?: string;
+  /**
+   * Whether sign-in was confirmed. "unverified" means the tool is installed but its
+   * login state could not be read; "not-signed-in" sources contribute no models.
+   */
+  authStatus?: 'verified' | 'unverified' | 'not-signed-in';
+  /** True when the model list is a built-in guess rather than a live listing. */
+  provisional?: boolean;
 }
 
 export interface SystemModelCatalog {

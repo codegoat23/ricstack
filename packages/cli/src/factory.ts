@@ -394,16 +394,21 @@ export async function createLiveOrchestrator(
     artifacts: workspace.artifacts,
     runtimes,
     resolveAgentTarget: async (role, configured) => {
-      if (catalog.models.length === 0) {
-        catalog = await discovery.discover({ vault: workspace.vault, forceRefresh: true });
-        registerLocalProviders(catalog);
-      }
+      // Re-read the catalog for every routing decision (cached, refreshed in the background) so
+      // sign-ins, stopped servers and provisional model lists are picked up during long runs.
+      catalog = await discovery.discover({
+        vault: workspace.vault,
+        forceRefresh: catalog.models.length === 0,
+      });
+      registerLocalProviders(catalog);
       const availableCliRuntimes = new Set(
         catalog.sources
           .filter((s) => s.available && s.kind !== 'cloud-api' && s.kind !== 'local-server')
           .map((s) => s.id),
       );
-      const activeRuntimes = new Set<string>(['native', 'mock', ...availableCliRuntimes]);
+      // "mock" is deliberately absent: MockRuntime only works with a test handler, so a
+      // configured mock target must be rerouted to a real model instead of failing mid-job.
+      const activeRuntimes = new Set<string>(['native', ...availableCliRuntimes]);
       const registeredNativeProviders = new Set(providers.list().filter((id) => id !== 'mock'));
       return resolveEffectiveAgentTarget({
         role,
