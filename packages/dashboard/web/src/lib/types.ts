@@ -604,3 +604,11 @@ export const PIPELINE_STAGES: Array<{ id: JobStage; label: string; short: string
   { id: 'approve', label: 'Approver', short: 'Approve' },
   { id: 'merged', label: 'Delivered', short: 'Merged' },
 ];
+
+/**
+ * True while a job rests on a model usage limit. Stays true for a minute after the reset so
+ * the countdown can show "Resuming…" until the server's update arrives.
+ */
+export function isRateLimitPaused(job: Pick<JobSummary, 'pausedUntil'>, now: number = Date.now()): boolean {
+  return Boolean(job.pausedUntil && Date.parse(job.pausedUntil) > now - 60_000);
+}

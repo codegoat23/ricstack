@@ -25,6 +25,7 @@ import { humanErrorSummary, humanStageName } from '@/lib/humanize';
 import { notify } from '@/lib/toast';
 import {
   ACTIVE_STAGES,
+  isRateLimitPaused,
   WAITING_STAGES,
   type DashboardConfigResponse,
   type FigmaWatchStatusResponse,
@@ -300,8 +301,18 @@ export function App() {
     void refreshDetail(selectedId);
   }, [selectedId, jobs, refreshDetail]);
 
+  // Jobs resting on a model usage limit keep their stage but are not working, so they are
+  // counted separately (soonest reset first) instead of as active.
+  const pausedJobs = React.useMemo(
+    () =>
+      jobs
+        .filter((j) => isRateLimitPaused(j))
+        .sort((a, b) => Date.parse(a.pausedUntil!) - Date.parse(b.pausedUntil!)),
+    [jobs],
+  );
+
   const activeCount = React.useMemo(
-    () => jobs.filter((j) => ACTIVE_STAGES.has(j.stage)).length,
+    () => jobs.filter((j) => ACTIVE_STAGES.has(j.stage) && !isRateLimitPaused(j)).length,
     [jobs],
   );
 
@@ -472,9 +483,9 @@ export function App() {
         connected={connected}
         activeCount={activeCount}
         activeStage={
-          detail && ACTIVE_STAGES.has(detail.job.stage)
+          detail && ACTIVE_STAGES.has(detail.job.stage) && !isRateLimitPaused(detail.job)
             ? detail.job.stage
-            : jobs.find((j) => ACTIVE_STAGES.has(j.stage))?.stage ?? null
+            : jobs.find((j) => ACTIVE_STAGES.has(j.stage) && !isRateLimitPaused(j))?.stage ?? null
         }
         attentionCount={attentionCount}
         totalJobs={jobs.length}
@@ -484,6 +495,11 @@ export function App() {
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onOpenSubmit={() => setSubmitOpen(true)}
         onOpenNotifications={() => setDrawerOpen(true)}
+        pausedJobs={pausedJobs}
+        onSelectJob={(id) => {
+          setSelectedId(id);
+          setViewMode('workbench');
+        }}
       />
 
       {viewMode === 'board' ? (
@@ -540,7 +556,7 @@ export function App() {
                       />
                     </div>
 
-                    {detail.job.pausedUntil && Date.parse(detail.job.pausedUntil) > Date.now() - 60_000 ? (
+                    {isRateLimitPaused(detail.job) ? (
                       <RateLimitCountdown
                         job={detail.job}
                         busy={actionBusy}

@@ -1,11 +1,12 @@
 import * as React from 'react';
-import { Figma, GitPullRequest } from '@/components/icons';
+import { Countdown } from '@/components/arc/countdown/countdown';
+import { Clock, Figma, GitPullRequest } from '@/components/icons';
 import { stageToTone } from '@/components/ai-elements/queue';
 import { AgentAvatar, stageToAgentRole } from '@/components/space-ui/agent-avatar';
 import { AgentOrb } from '@/components/space-ui/agent-orb';
 import { StatusBadge } from '@/components/space-ui/status-badge';
 import { Badge } from '@/components/ui/badge';
-import { ACTIVE_STAGES, type JobStage, type JobSummary } from '@/lib/types';
+import { ACTIVE_STAGES, isRateLimitPaused, type JobStage, type JobSummary } from '@/lib/types';
 import { formatCurrency } from '@/lib/utils';
 
 const BOARD_COLUMNS: Array<{ title: string; stages: JobStage[] }> = [
@@ -40,13 +41,19 @@ export function PipelineBoardView({
             </div>
             <div className="flex flex-1 flex-col gap-2 overflow-y-auto">
               {items.map((job) => {
-                const isActive = ACTIVE_STAGES.has(job.stage);
+                // A job resting on a usage limit keeps its stage but is not actually working.
+                const isPaused = isRateLimitPaused(job);
+                const isActive = ACTIVE_STAGES.has(job.stage) && !isPaused;
                 return (
                   <button
                     key={job.id}
                     type="button"
                     onClick={() => onSelectJob(job.id)}
-                    className="rounded-lg border border-border bg-card p-3 text-left transition-colors hover:border-primary/50 cursor-pointer"
+                    className={
+                      isPaused
+                        ? 'rounded-lg border border-amber-500/40 bg-card p-3 text-left transition-colors hover:border-amber-500/70 cursor-pointer'
+                        : 'rounded-lg border border-border bg-card p-3 text-left transition-colors hover:border-primary/50 cursor-pointer'
+                    }
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
@@ -67,14 +74,27 @@ export function PipelineBoardView({
                         {job.issueNumber !== null ? `#${job.issueNumber}` : 'IDEA'}
                       </span>
                       <StatusBadge
-                        tone={stageToTone(job.stage)}
+                        tone={isPaused ? 'waiting' : stageToTone(job.stage)}
                         pulse={isActive || job.stage === 'awaiting_approval'}
-                        label={job.pendingCheckpoint ?? job.stage}
+                        label={isPaused ? `${job.stage} · resting` : job.pendingCheckpoint ?? job.stage}
                       />
                     </div>
                     <div className="mt-1.5 line-clamp-2 text-xs font-medium text-foreground">
                       {job.issueTitle}
                     </div>
+                    {isPaused && job.pausedUntil && (
+                      <div className="mt-2 flex items-center gap-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                        <Clock className="h-3 w-3 shrink-0" />
+                        <span>Usage limit · resumes in</span>
+                        <Countdown
+                          target={job.pausedUntil}
+                          units={['hours', 'minutes', 'seconds']}
+                          variant="compact"
+                          completeLabel="Resuming…"
+                          label={`Job ${job.issueNumber !== null ? `#${job.issueNumber}` : job.id} resumes in`}
+                        />
+                      </div>
+                    )}
                     <div className="mt-2 flex flex-wrap gap-1">
                       {job.figmaUrl && (
                         <Badge variant="outline" className="gap-0.5 text-[10px]">

@@ -1,12 +1,13 @@
 import * as React from 'react';
-import { Bell, Columns3, Cpu, Moon, Plus, Sun, TerminalSquare } from '@/components/icons';
+import { Countdown } from '@/components/arc/countdown/countdown';
+import { Bell, Clock, Columns3, Cpu, Moon, Plus, Sun, TerminalSquare } from '@/components/icons';
 import { AgentOrb, stageToOrbState, useRotatingStatus } from '@/components/space-ui/agent-orb';
 import { Swap } from '@/features/operations/ops-motion';
 import { StatusBadge } from '@/components/space-ui/status-badge';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import type { OverviewResponse } from '@/lib/types';
+import type { JobSummary, OverviewResponse } from '@/lib/types';
 import { formatCurrency } from '@/lib/utils';
 
 export interface TopBarProps {
@@ -22,6 +23,9 @@ export interface TopBarProps {
   onToggleTheme: () => void;
   onOpenSubmit: () => void;
   onOpenNotifications: () => void;
+  /** Jobs resting on a model usage limit, soonest reset first. */
+  pausedJobs?: JobSummary[];
+  onSelectJob?: (jobId: string) => void;
 }
 
 export function TopBar({
@@ -37,7 +41,10 @@ export function TopBar({
   onToggleTheme,
   onOpenSubmit,
   onOpenNotifications,
+  pausedJobs = [],
+  onSelectJob,
 }: TopBarProps) {
+  const nextPaused = pausedJobs[0];
   const activeStatusPhrase = useRotatingStatus(activeStage ?? 'build', activeCount > 0, 2600);
   return (
     <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-3.5">
@@ -74,6 +81,31 @@ export function TopBar({
               </span>
             </Swap>
           </span>
+        )}
+        {nextPaused?.pausedUntil && (
+          <button
+            type="button"
+            onClick={() => onSelectJob?.(nextPaused.id)}
+            title={
+              pausedJobs.length > 1
+                ? `${pausedJobs.length} jobs are resting on a model usage limit. Showing the next to resume.`
+                : 'This job is resting on a model usage limit and resumes on its own.'
+            }
+            className="hidden md:inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 py-0.5 pl-2.5 pr-1 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300 cursor-pointer"
+          >
+            <Clock className="h-3 w-3" />
+            <span>
+              {pausedJobs.length > 1 ? `${pausedJobs.length} resting · next in` : 'Resting · resumes in'}
+            </span>
+            <Countdown
+              key={nextPaused.id}
+              target={nextPaused.pausedUntil}
+              units={['hours', 'minutes', 'seconds']}
+              variant="compact"
+              completeLabel="Resuming…"
+              label="Next job resumes in"
+            />
+          </button>
         )}
       </div>
 
