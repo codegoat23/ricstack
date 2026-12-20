@@ -26,13 +26,15 @@ describe('@ricstack/figma', () => {
     expect(() => parseFigmaUrl('https://evil.example.com/design/AbCd1234/App')).toThrow(/not a valid Figma domain/);
   });
 
-  it('communicates over Streamable HTTP MCP (JSON + SSE) with session reuse and bearer auth', async () => {
+  it('communicates over Streamable HTTP MCP (JSON + SSE) with session reuse and X-Figma-Token for figd_ PATs', async () => {
     const methods: string[] = [];
     let receivedSession = '';
+    let receivedFigmaHeader = '';
     let receivedAuth = '';
 
     const fakeFetch: typeof fetch = async (_url, init) => {
       const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (headers['X-Figma-Token']) receivedFigmaHeader = headers['X-Figma-Token'];
       if (headers.Authorization) receivedAuth = headers.Authorization;
       if (headers['Mcp-Session-Id']) receivedSession = headers['Mcp-Session-Id'];
 
@@ -84,9 +86,22 @@ describe('@ricstack/figma', () => {
     expect(snap.designContext).toBe('Hero Screen with CTA Button');
     expect(snap.metadata).toBe('result:get_metadata');
     expect(snap.variableDefs).toBe('result:get_variable_defs');
-    expect(receivedAuth).toBe('Bearer figd_testtoken1234567890123456');
+    expect(receivedFigmaHeader).toBe('figd_testtoken1234567890123456');
+    expect(receivedAuth).toBe('');
     expect(receivedSession).toBe('sess-123');
     expect(methods[0]).toBe('initialize');
+
+    // Non-figd OAuth tokens still use Authorization: Bearer
+    receivedFigmaHeader = '';
+    receivedAuth = '';
+    const oauthGw = new HttpFigmaMcpGateway({
+      mcpUrl: FIGMA_REMOTE_MCP_URL,
+      accessToken: 'oauth_figma_token_abc123',
+      fetchImpl: fakeFetch,
+    });
+    await oauthGw.inspectDesign('https://www.figma.com/design/FileKey99/Landing?node-id=2-5');
+    expect(receivedAuth).toBe('Bearer oauth_figma_token_abc123');
+    expect(receivedFigmaHeader).toBe('');
   });
 
   it('supports deterministic InMemoryFigmaMcpGateway for tests', async () => {

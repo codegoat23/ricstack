@@ -121,7 +121,11 @@ export class HttpFigmaMcpGateway implements FigmaMcpGateway {
         Accept: 'application/json, text/event-stream',
       };
       if (this.accessToken) {
-        headers.Authorization = `Bearer ${this.accessToken}`;
+        if (this.accessToken.startsWith('figd_')) {
+          headers['X-Figma-Token'] = this.accessToken;
+        } else {
+          headers.Authorization = `Bearer ${this.accessToken}`;
+        }
       }
       if (this.sessionId) {
         headers['Mcp-Session-Id'] = this.sessionId;

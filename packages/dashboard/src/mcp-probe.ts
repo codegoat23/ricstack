@@ -146,7 +146,11 @@ export async function probeHttpMcpServer(options: McpProbeOptions): Promise<McpP
         Accept: 'application/json, text/event-stream',
       };
       if (token) {
-        headers.Authorization = `Bearer ${token}`;
+        if (token.startsWith('figd_')) {
+          headers['X-Figma-Token'] = token;
+        } else {
+          headers.Authorization = `Bearer ${token}`;
+        }
       }
       if (sessionId) {
         headers['Mcp-Session-Id'] = sessionId;

@@ -138,7 +138,11 @@ export class McpToolBridge {
         Accept: 'application/json, text/event-stream',
       };
       if (token) {
-        headers.Authorization = `Bearer ${token}`;
+        if (token.startsWith('figd_')) {
+          headers['X-Figma-Token'] = token;
+        } else {
+          headers.Authorization = `Bearer ${token}`;
+        }
       }
       const sid = this.sessions.get(server.id);
       if (sid) {
