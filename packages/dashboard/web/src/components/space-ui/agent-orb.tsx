@@ -65,35 +65,167 @@ export function roleToOrbState(role?: string | null): ThinkingOrbState {
   return 'working';
 }
 
+export const STAGE_STATUS_PHRASES: Record<string, readonly string[]> = {
+  intake: [
+    'Triaging...',
+    'Reading the brief...',
+    'Sizing up scope...',
+    'Weighing risk...',
+    'Connecting dots...',
+  ],
+  design_inspect: [
+    'Designing...',
+    'Inspecting Figma...',
+    'Sampling tokens...',
+    'Studying layouts...',
+    'Mapping components...',
+  ],
+  routing: [
+    'Assembling crew...',
+    'Matching models...',
+    'Dispatching agents...',
+    'Charting the route...',
+  ],
+  spec: [
+    'Drafting spec...',
+    'Crystallizing requirements...',
+    'Writing acceptance criteria...',
+    'Sharpening the plan...',
+  ],
+  architect: [
+    'Architecting...',
+    'Blueprinting modules...',
+    'Sketching boundaries...',
+    'Shaping the system...',
+  ],
+  build: [
+    'Cooking...',
+    'Crafting code...',
+    'Wiring components...',
+    'Forging features...',
+    'Hammering out logic...',
+    'Tinkering...',
+  ],
+  gate: [
+    'Running checks...',
+    'Compiling & linting...',
+    'Stress-testing...',
+    'Guarding the gate...',
+  ],
+  review: [
+    'Auditing diff...',
+    'Checking edge cases...',
+    'Reviewing craft...',
+    'Polishing details...',
+  ],
+  approve: [
+    'Weighing verdict...',
+    'Verifying criteria...',
+    'Final quality check...',
+    'Preparing sign-off...',
+  ],
+  merging: [
+    'Syncing with main...',
+    'Landing the PR...',
+    'Shipping changes...',
+    'Wrapping up delivery...',
+  ],
+  awaiting_approval: [
+    'Waiting on your nod...',
+    'Ready for your call...',
+    'Standing by for approval...',
+  ],
+  needs_human: [
+    'Waiting for your input...',
+    'Need your decision...',
+    'Listening for you...',
+  ],
+  needs_info: [
+    'Waiting for details...',
+    'Listening for your reply...',
+  ],
+  thinking: [
+    'Thinking...',
+    'Cooking...',
+    'Pondering...',
+    'Weaving thoughts...',
+    'Brewing ideas...',
+  ],
+};
+
+export const ROLE_STATUS_PHRASES: Record<string, readonly string[]> = {
+  intake: STAGE_STATUS_PHRASES.intake!,
+  'design-inspector': STAGE_STATUS_PHRASES.design_inspect!,
+  spec: STAGE_STATUS_PHRASES.spec!,
+  architect: STAGE_STATUS_PHRASES.architect!,
+  builder: STAGE_STATUS_PHRASES.build!,
+  'reviewer-code': [
+    'Auditing code...',
+    'Hunting edge cases...',
+    'Reviewing logic...',
+    'Polishing diffs...',
+  ],
+  'reviewer-ux': [
+    'Testing flows...',
+    'Checking ergonomics...',
+    'Walking user journeys...',
+    'Refining UX...',
+  ],
+  'reviewer-ui': [
+    'Pixel-checking...',
+    'Comparing with Figma...',
+    'Tuning visual polish...',
+    'Inspecting layout...',
+  ],
+  'reviewer-security': [
+    'Threat-modeling...',
+    'Scanning for leaks...',
+    'Hardening edges...',
+    'Auditing permissions...',
+  ],
+  approver: STAGE_STATUS_PHRASES.approve!,
+  orchestrator: STAGE_STATUS_PHRASES.thinking!,
+};
+
+export function getStatusPhrases(key?: string | null): readonly string[] {
+  if (!key) return STAGE_STATUS_PHRASES.thinking!;
+  const k = key.toLowerCase();
+  if (ROLE_STATUS_PHRASES[k]) return ROLE_STATUS_PHRASES[k]!;
+  if (STAGE_STATUS_PHRASES[k]) return STAGE_STATUS_PHRASES[k]!;
+  if (k.startsWith('reviewer-')) return STAGE_STATUS_PHRASES.review!;
+  return STAGE_STATUS_PHRASES.thinking!;
+}
+
+/**
+ * Cycles smoothly through Claude-style contextual status verbs while `active` is true.
+ * Automatically freezes on the first phrase when reduced motion is enabled.
+ */
+export function useRotatingStatus(
+  stageOrRole?: string | null,
+  active = true,
+  intervalMs = 2600,
+): string {
+  const reduced = useReducedMotion();
+  const phrases = React.useMemo(() => getStatusPhrases(stageOrRole), [stageOrRole]);
+  const [idx, setIdx] = React.useState(0);
+
+  React.useEffect(() => {
+    setIdx(0);
+  }, [stageOrRole]);
+
+  React.useEffect(() => {
+    if (!active || reduced || phrases.length <= 1) return;
+    const timer = window.setInterval(() => {
+      setIdx((prev) => (prev + 1) % phrases.length);
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [active, reduced, phrases, intervalMs]);
+
+  return phrases[idx % phrases.length] ?? 'Working...';
+}
+
 export function stageToOrbLabel(stage?: JobStage | string | null): string {
-  switch (stage) {
-    case 'intake':
-      return 'Triaging issue';
-    case 'design_inspect':
-      return 'Inspecting Figma';
-    case 'routing':
-      return 'Routing agents';
-    case 'spec':
-      return 'Composing spec';
-    case 'architect':
-      return 'Shaping architecture';
-    case 'build':
-      return 'Building changes';
-    case 'gate':
-      return 'Running gate checks';
-    case 'review':
-      return 'Reviewing diff';
-    case 'approve':
-      return 'Evaluating approval';
-    case 'merging':
-      return 'Merging PR';
-    case 'awaiting_approval':
-    case 'needs_human':
-    case 'needs_info':
-      return 'Listening for you';
-    default:
-      return 'Working';
-  }
+  return getStatusPhrases(stage)[0] ?? 'Working...';
 }
 
 export interface AgentOrbProps {

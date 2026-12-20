@@ -453,6 +453,11 @@ export function App() {
         overview={overview}
         connected={connected}
         activeCount={activeCount}
+        activeStage={
+          detail && ACTIVE_STAGES.has(detail.job.stage)
+            ? detail.job.stage
+            : jobs.find((j) => ACTIVE_STAGES.has(j.stage))?.stage ?? null
+        }
         attentionCount={attentionCount}
         totalJobs={jobs.length}
         viewMode={viewMode}
@@ -554,7 +559,7 @@ export function App() {
                         />
                       )}
 
-                    <AgentOrchestratorPanel detail={detail} />
+                    <AgentOrchestratorPanel detail={detail} modelsCatalog={modelsCatalog} />
 
                     <OperationsWorkflowsTab
                       detail={detail}

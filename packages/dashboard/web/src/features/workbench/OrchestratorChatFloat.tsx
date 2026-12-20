@@ -26,9 +26,10 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   AgentOrb,
-  stageToOrbLabel,
   stageToOrbState,
+  useRotatingStatus,
 } from '@/components/space-ui/agent-orb';
+import { Swap } from '@/features/operations/ops-motion';
 import {
   ACTIVE_STAGES,
   WAITING_STAGES,
@@ -304,6 +305,11 @@ export function OrchestratorChatFloat({
     {},
   );
   const [ghostTyping, setGhostTyping] = React.useState(false);
+  const rotatingGhostStatus = useRotatingStatus(
+    ghostTyping ? 'thinking' : job?.stage,
+    ghostTyping || isRunning || isWaiting,
+    2500,
+  );
   const [reactionsByMsg, setReactionsByMsg] = React.useState<ReactionMap>(() =>
     loadStoredReactions(`ricstack:ghost-reactions:${jobKey}`),
   );
@@ -702,9 +708,9 @@ export function OrchestratorChatFloat({
                         orbSize={20}
                         active
                       />
-                      <span>
-                        {ghostTyping ? 'Thinking...' : stageToOrbLabel(job?.stage)}
-                      </span>
+                      <Swap id={rotatingGhostStatus}>
+                        <span>{rotatingGhostStatus}</span>
+                      </Swap>
                     </span>
                   )}
                 </div>
@@ -864,9 +870,9 @@ export function OrchestratorChatFloat({
                     />
                     <div className="min-w-0 flex-1">
                       <div className="text-xs font-semibold text-foreground">
-                        {ghostTyping
-                          ? 'Ghost is thinking...'
-                          : stageToOrbLabel(job?.stage)}
+                        <Swap id={rotatingGhostStatus}>
+                          <span>{rotatingGhostStatus}</span>
+                        </Swap>
                       </div>
                       <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
                         {job

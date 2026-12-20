@@ -8,7 +8,7 @@ import {
   XCircle,
 } from '@/components/icons';
 import { motion, useReducedMotion } from 'motion/react';
-import { AgentOrb, stageToOrbState } from '@/components/space-ui/agent-orb';
+import { AgentOrb, stageToOrbState, useRotatingStatus } from '@/components/space-ui/agent-orb';
 import { ChecksTerminalTab } from '@/features/workbench/ChecksTerminalTab';
 import { ACTIVE_STAGES, type JobDetailResponse, type JobStage } from '@/lib/types';
 import { cn, formatRelativeTime } from '@/lib/utils';
@@ -108,6 +108,12 @@ export function OperationsWorkflowsTab({
 
   const settled = shown >= events.length;
 
+  const activeStepPhrase = useRotatingStatus(
+    detail.job.stage,
+    ACTIVE_STAGES.has(detail.job.stage),
+    2400,
+  );
+
   return (
     <div className="space-y-6">
       <OpsPanel
@@ -168,7 +174,13 @@ export function OperationsWorkflowsTab({
                   : (shown === idx && !settled) || isLiveStep
                     ? 'running'
                     : 'done';
-              return (
+              const activeStepPhrase = useRotatingStatus(
+    detail.job.stage,
+    ACTIVE_STAGES.has(detail.job.stage),
+    2400,
+  );
+
+  return (
                 <li
                   key={ev.id}
                   className={cn(
@@ -191,7 +203,9 @@ export function OperationsWorkflowsTab({
                       {state === 'queued' ? (
                         'Waiting'
                       ) : state === 'running' ? (
-                        <Shimmer active>Executing stage step...</Shimmer>
+                        <Swap id={activeStepPhrase}>
+                          <Shimmer active>{activeStepPhrase}</Shimmer>
+                        </Swap>
                       ) : nonce > 0 ? (
                         <StreamText text={ev.message} />
                       ) : (
@@ -200,11 +214,11 @@ export function OperationsWorkflowsTab({
                     </p>
                   </div>
                   <span className="shrink-0 pt-1 text-right font-mono text-[10px] text-muted-foreground">
-                    <Swap id={state}>
+                    <Swap id={state === 'running' ? activeStepPhrase : state}>
                       {state === 'done'
                         ? formatRelativeTime(ev.createdAt)
                         : state === 'running'
-                          ? 'Running'
+                          ? activeStepPhrase
                           : 'Queued'}
                     </Swap>
                   </span>

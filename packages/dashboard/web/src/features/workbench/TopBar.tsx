@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Bell, Columns3, Cpu, Moon, Plus, Sun, TerminalSquare } from '@/components/icons';
-import { AgentOrb } from '@/components/space-ui/agent-orb';
+import { AgentOrb, stageToOrbState, useRotatingStatus } from '@/components/space-ui/agent-orb';
+import { Swap } from '@/features/operations/ops-motion';
 import { StatusBadge } from '@/components/space-ui/status-badge';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -12,6 +13,7 @@ export interface TopBarProps {
   overview: OverviewResponse | null;
   connected: boolean;
   activeCount: number;
+  activeStage?: string | null;
   attentionCount: number;
   totalJobs: number;
   viewMode: 'workbench' | 'board';
@@ -26,6 +28,7 @@ export function TopBar({
   overview,
   connected,
   activeCount,
+  activeStage,
   attentionCount,
   totalJobs,
   viewMode,
@@ -35,6 +38,7 @@ export function TopBar({
   onOpenSubmit,
   onOpenNotifications,
 }: TopBarProps) {
+  const activeStatusPhrase = useRotatingStatus(activeStage ?? 'build', activeCount > 0, 2600);
   return (
     <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-3.5">
       <div className="flex min-w-0 items-center gap-2.5">
@@ -62,9 +66,13 @@ export function TopBar({
           </span>
         )}
         {activeCount > 0 && (
-          <span className="hidden md:inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
-            <AgentOrb state="working" orbSize={20} active />
-            {activeCount} running
+          <span className="hidden md:inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-[11px] font-medium text-primary">
+            <AgentOrb state={stageToOrbState(activeStage)} orbSize={20} active />
+            <Swap id={activeStatusPhrase}>
+              <span>
+                {activeCount > 1 ? `${activeCount} · ${activeStatusPhrase}` : activeStatusPhrase}
+              </span>
+            </Swap>
           </span>
         )}
       </div>

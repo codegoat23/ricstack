@@ -3,8 +3,8 @@ import { BotAvatar } from 'bot-avatars';
 import { ChevronDown, ExternalLink, GitPullRequest, Play, Repeat, Stop } from '@/components/icons';
 import { motion, useReducedMotion } from 'motion/react';
 import { AgentAvatar, stageToAgentRole } from '@/components/space-ui/agent-avatar';
-import { AgentOrb, roleToOrbState } from '@/components/space-ui/agent-orb';
-import { ACTIVE_STAGES, type JobDetailResponse, type UsageItem } from '@/lib/types';
+import { AgentOrb, roleToOrbState, useRotatingStatus } from '@/components/space-ui/agent-orb';
+import { ACTIVE_STAGES, type JobDetailResponse, type SystemModelsResponse, type UsageItem } from '@/lib/types';
 import { cn, formatCurrency } from '@/lib/utils';
 import { Collapse, DrawCheck, heightSpring, Shimmer, StreamText, Swap } from './ops-motion';
 import { formatCompactTokens, ModeChip, OpsPanel, StatusDot } from './ops-ui';
@@ -235,7 +235,31 @@ function buildLanes(detail: JobDetailResponse): LaneData[] {
   });
 }
 
-export function AgentOrchestratorPanel({ detail }: { detail: JobDetailResponse }) {
+function LiveRoleHeadline({
+  role,
+  active,
+  fallback,
+}: {
+  role: string;
+  active: boolean;
+  fallback: string;
+}) {
+  const phrase = useRotatingStatus(role, active, 2500);
+  if (!active) return <>{fallback}</>;
+  return (
+    <Swap id={phrase}>
+      <Shimmer active>{phrase}</Shimmer>
+    </Swap>
+  );
+}
+
+export function AgentOrchestratorPanel({
+  detail,
+  modelsCatalog,
+}: {
+  detail: JobDetailResponse;
+  modelsCatalog?: SystemModelsResponse | null;
+}) {
   const reduce = useReducedMotion();
   const lanes = React.useMemo(() => buildLanes(detail), [detail]);
   const [expandedRole, setExpandedRole] = React.useState<string | null>(null);
@@ -395,6 +419,7 @@ export function AgentOrchestratorPanel({ detail }: { detail: JobDetailResponse }
 
   const { job } = detail;
   const isActive = ACTIVE_STAGES.has(job.stage);
+  const liveStagePhrase = useRotatingStatus(job.stage, isActive, 2600);
   const completedLanes = lanes.filter((l) => l.status === 'passed' || l.status === 'changes').length;
   const totalTokens = detail.usage.reduce((s, u) => s + u.inputTokens + u.outputTokens, 0);
 
@@ -558,7 +583,13 @@ export function AgentOrchestratorPanel({ detail }: { detail: JobDetailResponse }
               Ghost
               <span className="font-normal text-muted-foreground">Lead</span>
               <ModeChip
-                label={job.pendingCheckpoint ? `approve:${job.pendingCheckpoint}` : job.stage}
+                label={
+                  job.pendingCheckpoint
+                    ? `approve:${job.pendingCheckpoint}`
+                    : isActive
+                      ? liveStagePhrase
+                      : job.stage
+                }
                 tone={
                   job.stage === 'merged'
                     ? 'positive'
@@ -702,7 +733,11 @@ export function AgentOrchestratorPanel({ detail }: { detail: JobDetailResponse }
                   </div>
 
                   <p className="min-h-4 truncate text-xs text-foreground/90" title={lane.headline}>
-                    {isWorking ? <Shimmer active>{lane.headline}</Shimmer> : lane.headline}
+                    <LiveRoleHeadline
+                      role={lane.role}
+                      active={isWorking}
+                      fallback={lane.headline}
+                    />
                   </p>
 
                   <div className="mt-auto flex items-center justify-between gap-2 pt-1 text-[11px] text-muted-foreground">
@@ -723,7 +758,13 @@ export function AgentOrchestratorPanel({ detail }: { detail: JobDetailResponse }
                         />
                       )}
                       <span className="truncate font-mono text-[10px]">
-                        {lane.model ?? 'configured'}
+                        {(() => {
+                          if (lane.model) return lane.model;
+                          const assigned = modelsCatalog?.roleAssignments[lane.role];
+                          if (!assigned) return 'auto';
+                          const desc = modelsCatalog?.models.find((m) => m.id === assigned.model);
+                          return desc?.label ?? assigned.model;
+                        })()}
                       </span>
                     </span>
                     <span className="shrink-0 font-mono text-[10px] tabular-nums">
